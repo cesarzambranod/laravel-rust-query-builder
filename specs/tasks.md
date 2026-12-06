@@ -55,8 +55,12 @@ Fase 1 del plan de releases. Trazabilidad: se vincula al PR de esta rama al abri
 - [x] R1.3 README: "Scope & Architecture Notes" sustituye a "Current scope, limitations, and known risks"; `License` queda solo con `MIT`; comandos de desarrollo alineados con CI. No hay banner en `assets/` ni `docs/`.
 - [x] R1.4 Ergonomía de `QueryBuilderError`: todas las variantes exponen identificador rechazado y motivo; el mapeo 400/422 se documenta sin tocar la API (D-9, D-10; RF-04.4).
 - [x] R1.5 Verificación local completa, incluida Postgres real.
-- [ ] R1.6 PR hacia `main` con CI en verde.
+- [x] R1.6 PR hacia `main` con CI en verde. Absorbido en el release v0.2.0: 0.1.1 nunca se publicó por separado.
 
-## Release v0.2.0 — Relaciones y proyecciones (pendiente)
+## Release v0.2.0 — Relaciones y proyecciones
 
-Fase 2 del plan de releases: helpers de `includes` y `fields` en `ResolvedQueryPlan` y utilidades opcionales en `integrations::sea_orm`. Se especifica al abrir la fase, después de aprobar el cierre de v0.1.1.
+Fase 2 del plan de releases: helpers de `includes` y `fields` en `ResolvedQueryPlan` y utilidades opcionales en `integrations::sea_orm`.
+
+- [x] V2.1 Helpers en `ResolvedQueryPlan`: `includes_root`, `includes_by_depth`, `fields_for_resource`, `root_fields`.
+- [x] V2.2 `include_column` en `integrations::sea_orm`: resuelve un `IncludePath` a una columna mapeada (carga relacional sin N+1).
+- [x] V2.3 Verificación: `fmt`, `clippy`, `test`, `doc-test` y `postgres` en verde.
