@@ -1,0 +1,182 @@
+#![cfg(feature = "laravel-rust")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::cell::RefCell;
+
+use laravel::db::{Builder, Expr, col};
+use laravel::http::Request;
+use laravel::model::{HasMany, Relation, model};
+use laravel_rust_query_builder::integrations::laravel_rust::{
+    ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, resolve_request,
+};
+use laravel_rust_query_builder::{QueryBuilder, QueryBuilderError};
+
+#[model]
+pub struct User {
+    pub id: i64,
+    pub status: String,
+    #[has_many]
+    pub posts: HasMany<Post>,
+}
+
+#[model]
+pub struct Post {
+    pub id: i64,
+    pub user_id: i64,
+    #[has_many]
+    pub comments: HasMany<Comment>,
+}
+
+#[model]
+pub struct Comment {
+    pub id: i64,
+    pub post_id: i64,
+}
+
+fn request(uri: &str) -> Request {
+    Request::from_http(
+        axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+}
+
+#[test]
+fn resolves_raw_query_from_request_and_preserves_fields_in_the_plan() {
+    let builder = QueryBuilder::<Builder<User>>::new()
+        .allow_filter("status")
+        .allow_sort("id")
+        .allow_include("posts")
+        .allow_root_fields(["id"]);
+    let request = request("/users?filter%5Bstatus%5D=active&sort=-id&include=posts&fields=id");
+
+    let plan = resolve_request(&builder, &request).unwrap();
+
+    assert_eq!(plan.filters[0].field, "status");
+    assert_eq!(plan.sorts[0].field, "id");
+    assert_eq!(plan.includes[0].segments(), ["posts"]);
+    assert_eq!(plan.root_fields().unwrap(), &["id".to_string()]);
+}
+
+#[test]
+fn absent_query_resolves_to_an_empty_plan() {
+    let builder = QueryBuilder::<Builder<User>>::new();
+
+    let plan = resolve_request(&builder, &request("/users")).unwrap();
+
+    assert!(plan.filters.is_empty());
+    assert!(plan.sorts.is_empty());
+    assert!(plan.includes.is_empty());
+    assert!(plan.fields.is_empty());
+}
+
+#[test]
+fn malformed_request_query_is_rejected_by_the_core_parser() {
+    let builder = QueryBuilder::<Builder<User>>::new();
+
+    let error = resolve_request(&builder, &request("/users?filter%5B%5D=x"))
+        .err()
+        .unwrap();
+
+    assert!(matches!(error, QueryBuilderError::MalformedQuery(_)));
+}
+
+struct UserColumns;
+
+impl ColumnMap<User> for UserColumns {
+    fn column(&self, name: &str) -> Option<Expr> {
+        match name {
+            "id" => Some(col("id")),
+            "status" => Some(col("status")),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn applies_filters_and_sorts_only_through_explicit_column_mapping() {
+    let builder = QueryBuilder::<Builder<User>>::new()
+        .allow_filter("status")
+        .allow_sort("id");
+    let plan = builder
+        .resolve_str("filter[status]=active&sort=-id")
+        .unwrap();
+
+    let query = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap();
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("status"));
+    assert!(debug.contains("active"));
+    assert!(debug.contains("id"));
+}
+
+#[test]
+fn an_allowed_column_without_a_mapping_is_rejected() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_filter("unknown");
+    let plan = builder.resolve_str("filter[unknown]=value").unwrap();
+
+    let error = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap_err();
+
+    assert!(matches!(error, QueryBuilderError::MalformedQuery(_)));
+}
+
+struct UserRelations {
+    calls: RefCell<Vec<Vec<String>>>,
+}
+
+impl RelationMap<User> for UserRelations {
+    fn include(
+        &self,
+        query: Builder<User>,
+        path: &laravel_rust_query_builder::IncludePath,
+    ) -> Option<Builder<User>> {
+        self.calls.borrow_mut().push(path.segments().to_vec());
+        match path.segments() {
+            [relation] if relation == "posts" => Some(query.with(User::posts)),
+            [relation, nested] if relation == "posts" && nested == "comments" => {
+                Some(query.with(User::posts.with(Post::comments)))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn applies_root_and_nested_includes_through_typed_relations() {
+    let builder = QueryBuilder::<Builder<User>>::new()
+        .allow_include("posts")
+        .allow_include("posts.comments");
+    let plan = builder.resolve_str("include=posts,posts.comments").unwrap();
+    let relations = UserRelations {
+        calls: RefCell::new(Vec::new()),
+    };
+
+    let _query = apply_includes(User::query(), &plan, &relations).unwrap();
+
+    assert_eq!(
+        *relations.calls.borrow(),
+        vec![
+            vec!["posts".to_string()],
+            vec!["posts".to_string(), "comments".to_string()]
+        ]
+    );
+}
+
+#[test]
+fn an_unmapped_include_path_is_rejected() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_include("unknown");
+    let plan = builder.resolve_str("include=unknown").unwrap();
+    let relations = UserRelations {
+        calls: RefCell::new(Vec::new()),
+    };
+
+    let error = apply_includes(User::query(), &plan, &relations).unwrap_err();
+
+    assert!(matches!(error, QueryBuilderError::MalformedQuery(_)));
+}

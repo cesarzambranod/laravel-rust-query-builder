@@ -8,13 +8,17 @@ license = "MIT"
 [features]
 default = []
 sea-orm = ["dep:sea-orm"]
+laravel-rust = ["dep:laravel-rust"]
 
 [dependencies]
 form_urlencoded = "1.2.2"
+laravel-rust = { version = "=0.2.0", default-features = false, features = ["database"], optional = true }
 sea-orm = { version = "1", default-features = false, optional = true }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false }
+laravel-rust = { version = "=0.2.0", default-features = false, features = ["database-sqlite"] }
 sea-orm = { version = "1", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
@@ -22,6 +26,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 name = "sea_orm_db"
 path = "tests/sea_orm_db.rs"
 required-features = ["sea-orm"]
+
+[[test]]
+name = "laravel_rust"
+path = "tests/laravel_rust.rs"
+required-features = ["laravel-rust"]
 
 # RNF-01: no panics on user input. Tests may unwrap and index freely.
 [lints.clippy]
