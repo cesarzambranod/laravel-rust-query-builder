@@ -107,6 +107,22 @@ assert_eq!(plan.sorts[0].field, "id");
 # Ok(()) }
 ```
 
+For handlers that already expose a plain pair slice, use the dependency-free HTTP integration:
+
+```rust
+use laravel_rust_query_builder::{integrations::http::resolve_pairs, QueryBuilder};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let builder = QueryBuilder::<()>::new().allow_filter("status").allow_sort("id");
+let pairs = vec![
+    ("filter[status]".to_string(), "active".to_string()),
+    ("sort".to_string(), "-id".to_string()),
+];
+let plan = resolve_pairs(&builder, &pairs)?;
+assert_eq!(plan.filters[0].field, "status");
+# Ok(()) }
+```
+
 ## Example 3: SeaORM adapter
 
 Enable feature `sea-orm`. Map allowlisted names to real columns (explicit; no SQL strings built).
@@ -213,5 +229,9 @@ docker compose -f docker/compose.yml down -v
 ```
 
 ## License
+
+`includes` and relation-qualified `fields` are resolved by the application entity, and no native
+`laravel-rust` 0.2.0 ORM API is coupled into the core. This keeps the crate compatible across beta
+versions of that ecosystem.
 
 MIT

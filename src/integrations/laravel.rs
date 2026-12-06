@@ -3,6 +3,7 @@
 //! Laravel Rust handlers are Axum handlers, so query params can be extracted as key/value pairs.
 //! This module keeps the glue explicit and dependency-free.
 
+use crate::integrations::http;
 use crate::{QueryBuilder, QueryBuilderError, RawQueryParams, ResolvedQueryPlan};
 
 /// Parses framework-extracted key/value query pairs into [`RawQueryParams`].
@@ -12,7 +13,12 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    RawQueryParams::from_pairs(pairs)
+    http::params_from_pairs(
+        &pairs
+            .into_iter()
+            .map(|(key, value)| (key.as_ref().to_owned(), value.as_ref().to_owned()))
+            .collect::<Vec<(String, String)>>(),
+    )
 }
 
 /// Parses and validates framework-extracted key/value query pairs.

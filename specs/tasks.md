@@ -1,0 +1,46 @@
+# Plan de trabajo — laravel-rust-query-builder
+
+Cada tarea de código sigue TDD: test que falla → implementación mínima → refactor con los tests en verde.
+Referencia de comportamiento: spatie/laravel-query-builder 7.3.10 (commit `0593f3d`); divergencias en `design.md`.
+Verificación al cierre de cada fase:
+
+```sh
+cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
+```
+
+## Fase 1 — Inicialización, tipos base y errores
+
+- [x] T1.1 Inicializar el crate (`cargo init --lib` sobre el repo existente), añadir `thiserror` y configurar `[lints]`.
+- [x] T1.2 Declarar la estructura de módulos (`error`, `plan`, `query_params`, `builder`) y `#![forbid(unsafe_code)]`.
+- [x] T1.3 `QueryBuilderError` con tests de `Display` y de `std::error::Error`.
+- [x] T1.4 Tipos base de `plan` y traits `FilterHandler<Ctx>` / `SortHandler<Ctx>` con tests.
+- [x] T1.5 Verificación de la fase.
+
+## Fase 2 — Parser de `RawQueryParams`
+
+- [x] T2.1 `RawQueryParams::parse` para `filter[...]` (valores por comas, claves anidadas, claves malformadas).
+- [x] T2.2 `sort`, `include` y `fields` (con y sin recurso).
+- [x] T2.3 Casos borde: claves vacías, corchetes malformados, comas, espacios, entradas no ASCII y codificación de formulario.
+- [x] T2.4 Verificación de la fase.
+
+## Fase 3 — Motor `QueryBuilder`
+
+- [x] T3.1 Allowlists (`BTreeMap`/`BTreeSet`) y rechazos `Disallowed*`.
+- [x] T3.2 `default_sort` y resolución de sorts.
+- [x] T3.3 Handlers: `Exact`, `Partial`, personalizados, y validación de tipos (`InvalidFilterValue`).
+- [x] T3.4 Verificación de la fase.
+
+## Fase 4 — Documentación e integración
+
+- [x] T4.1 `README.md` con ejemplos y doc-tests.
+- [x] T4.2 Esqueleto de `integrations` tras la feature `integrations`.
+- [x] T4.3 Verificación final (`cargo test --all-features`, clippy, fmt).
+- [x] T4.4 Adaptador SeaORM mínimo (`feature = "sea-orm"`, mapeo explícito de columnas, aplica filtros/sorts). Includes/fields quedan en la app por ser específicos de entidad.
+- [x] T4.5 Ergonomía: `RawQueryParams::from_pairs`, `QueryBuilder::resolve_str/resolve_pairs/apply_custom_handlers`, `apply_plan` (root fields) en SeaORM.
+- [ ] T4.6 Adapter/extractor para el ORM+request real de Laravel Rust (bloqueado: falta API/ORM concreto).
+- [x] T4.10 Implementar `src/integrations/http.rs` para pares `&[(String, String)]`.
+- [x] T4.7 Decidir D-4: se mantiene el paso único (aprobado el 2026-12-05).
+- [ ] T4.9 Cubrir includes/fields por relación según entidad (bloqueado: falta API/ORM concreto).
+- [x] T4.8 Verificación real DB (SQLite + Postgres docker compose) y commit.
