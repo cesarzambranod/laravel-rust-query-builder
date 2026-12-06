@@ -201,17 +201,18 @@ QueryBuilder::<FakeQuery>::new().apply_custom_handlers(&mut ctx, &plan)?; // app
 # Ok(()) }
 ```
 
-## Current scope, limitations, and known risks
+## Scope & Architecture Notes
 
-- **T4.6 (native `laravel-rust` 0.2.0 ORM adapter): deferred.** `laravel-rust` 0.2.0 uses its own query/model API (`laravel::db` / `laravel::model`, beta). To avoid coupling the core to a moving beta API without a single clear `Ctx`, the crate currently provides framework-agnostic request extraction via key/value pairs (`RawQueryParams::from_pairs` / `integrations::laravel::resolve_pairs`) and a SeaORM adapter. A native Laravel Rust ORM adapter can be added later behind an optional feature once the target API is fixed.
-- **Includes and per-relation `fields` in SeaORM:** the core validates allowlists and builds the plan (`plan.includes`, `plan.fields`). Relation loading/projection is entity-specific in SeaORM, so `apply_plan` applies only **root** field selection (`fields=id,name`); includes and per-relation fields are left to the application/entity layer.
-- **Custom handlers (D-4 risk):** prefer implementing `validate()` (runs during `resolve()`, before mutating `ctx`) and keep `apply()` mutation-only. If a handler only implements `apply()` and fails mid-way, the caller must discard `ctx`/`Select` (it may be partially mutated). For typed SeaORM filters, use `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` (parse/validate all values before mutation).
+- **The core is decoupled from `laravel-rust` 0.2.0 (beta).** `RawQueryParams` → `QueryBuilder` → `ResolvedQueryPlan` knows nothing about HTTP, SQL or ORMs; `Ctx` is supplied by the integration. `laravel-rust` 0.2.0 still moves its query/model API (`laravel::db` / `laravel::model`), so there is deliberately no native adapter: handlers extract key/value pairs (`RawQueryParams::from_pairs`, `integrations::http::resolve_pairs`, `integrations::laravel::resolve_pairs`) and the plan is applied to SeaORM or to the application's own query type. A native adapter can be added behind an optional feature once that API is stable.
+- **`apply_plan` projects root fields only.** `plan.includes` and `plan.fields[relation]` are validated and carried by the plan, but relation loading and per-relation projection are entity-specific in SeaORM. `apply_plan` therefore applies filters, sorts and the root projection (`fields=id,name`); includes and relation fields are consumed by the application/entity layer.
+- **Custom handlers follow `validate()` + `apply()`.** `resolve()` runs every custom handler's `validate()` before a plan exists, so no `Ctx` is touched until the whole query is known to be valid; `apply()` only mutates. A handler that implements only `apply()` and fails mid-way may leave `Ctx` partially mutated: discard it. For typed SeaORM filters, `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` parse every value before mutating the `Select`.
+- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` → `422 Unprocessable Entity`. One case to watch: the SeaORM adapter reports a missing `ColumnMap` entry as `MalformedQuery`, which is a server configuration gap rather than a client error.
 
 ## Development
 
 ```sh
 cargo fmt --check
-cargo clippy --all-features -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 cargo test --doc --all-features
 ```
@@ -229,9 +230,5 @@ docker compose -f docker/compose.yml down -v
 ```
 
 ## License
-
-`includes` and relation-qualified `fields` are resolved by the application entity, and no native
-`laravel-rust` 0.2.0 ORM API is coupled into the core. This keeps the crate compatible across beta
-versions of that ecosystem.
 
 MIT

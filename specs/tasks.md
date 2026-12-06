@@ -5,9 +5,10 @@ Referencia de comportamiento: spatie/laravel-query-builder 7.3.10 (commit `0593f
 Verificación al cierre de cada fase:
 
 ```sh
-cargo test
-cargo clippy -- -D warnings
 cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+cargo test --doc --all-features
 ```
 
 ## Fase 1 — Inicialización, tipos base y errores
@@ -44,3 +45,18 @@ cargo fmt --check
 - [x] T4.7 Decidir D-4: se mantiene el paso único (aprobado el 2026-12-05).
 - [ ] T4.9 Cubrir includes/fields por relación según entidad (bloqueado: falta API/ORM concreto).
 - [x] T4.8 Verificación real DB (SQLite + Postgres docker compose) y commit.
+
+## Release v0.1.1 — CI y documentación
+
+Fase 1 del plan de releases. Trazabilidad: se vincula al PR de esta rama al abrirlo.
+
+- [x] R1.1 Sincronizar la spec con GitHub: no hay issues ni milestones; el único artefacto es el PR #1 (mergeado) y no contradice `specs/`.
+- [x] R1.2 CI (`.github/workflows/ci.yml`): jobs `fmt`, `clippy`, `test`, `doc-test` y `postgres` (servicio `postgres:16`) en `push` y `pull_request` hacia `main` y `develop` (RNF-03).
+- [x] R1.3 README: "Scope & Architecture Notes" sustituye a "Current scope, limitations, and known risks"; `License` queda solo con `MIT`; comandos de desarrollo alineados con CI. No hay banner en `assets/` ni `docs/`.
+- [x] R1.4 Ergonomía de `QueryBuilderError`: todas las variantes exponen identificador rechazado y motivo; el mapeo 400/422 se documenta sin tocar la API (D-9, D-10; RF-04.4).
+- [x] R1.5 Verificación local completa, incluida Postgres real.
+- [ ] R1.6 PR hacia `main` con CI en verde.
+
+## Release v0.2.0 — Relaciones y proyecciones (pendiente)
+
+Fase 2 del plan de releases: helpers de `includes` y `fields` en `ResolvedQueryPlan` y utilidades opcionales en `integrations::sea_orm`. Se especifica al abrir la fase, después de aprobar el cierre de v0.1.1.
