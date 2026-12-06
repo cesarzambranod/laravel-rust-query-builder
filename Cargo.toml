@@ -1,0 +1,33 @@
+[package]
+name = "laravel-rust-query-builder"
+version = "0.1.0"
+edition = "2024"
+description = "Type-safe, allowlist-driven query building from HTTP query strings for Laravel Rust"
+license = "MIT"
+
+[features]
+default = []
+sea-orm = ["dep:sea-orm"]
+
+[dependencies]
+form_urlencoded = "1.2.2"
+sea-orm = { version = "1", default-features = false, optional = true }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+sea-orm = { version = "1", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[[test]]
+name = "sea_orm_db"
+path = "tests/sea_orm_db.rs"
+required-features = ["sea-orm"]
+
+# RNF-01: no panics on user input. Tests may unwrap and index freely.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"

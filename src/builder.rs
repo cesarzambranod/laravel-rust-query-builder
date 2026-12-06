@@ -1,0 +1,651 @@
+//! Allowlists, handlers, and the query builder.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::error::QueryBuilderError;
+use crate::plan::{
+    AppliedFilter, AppliedSort, FilterMode, IncludePath, ResolvedQueryPlan, SortDirection,
+};
+use crate::query_params::RawQueryParams;
+
+/// Validates the values of one filter and applies it to `Ctx`.
+///
+/// A handler that rejects a value returns
+/// [`InvalidFilterValue`](QueryBuilderError::InvalidFilterValue) and leaves `ctx` untouched.
+pub trait FilterHandler<Ctx>: Send + Sync {
+    /// Applies the filter named `field` with the raw `values` from the query string.
+    fn apply(&self, ctx: &mut Ctx, field: &str, values: &[String])
+    -> Result<(), QueryBuilderError>;
+}
+
+/// Applies one sort to `Ctx`.
+pub trait SortHandler<Ctx>: Send + Sync {
+    /// Sorts by `field` in `direction`.
+    fn apply(&self, ctx: &mut Ctx, field: &str, direction: SortDirection);
+}
+
+#[derive(Clone)]
+enum AllowedSort<Ctx> {
+    Column,
+    Custom(Arc<dyn SortHandler<Ctx>>),
+}
+
+/// Validates [`RawQueryParams`] against allowlists and produces a [`ResolvedQueryPlan`].
+pub struct QueryBuilder<Ctx> {
+    allowed_filters: BTreeMap<String, FilterMode<Ctx>>,
+    allowed_sorts: BTreeMap<String, AllowedSort<Ctx>>,
+    allowed_includes: BTreeSet<Vec<String>>,
+    allowed_fields: BTreeMap<Option<String>, BTreeSet<String>>,
+    default_sorts: Vec<String>,
+}
+
+impl<Ctx> Default for QueryBuilder<Ctx> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Ctx> QueryBuilder<Ctx> {
+    /// Creates an empty builder. Nothing is allowed until explicitly registered.
+    pub fn new() -> Self {
+        Self {
+            allowed_filters: BTreeMap::new(),
+            allowed_sorts: BTreeMap::new(),
+            allowed_includes: BTreeSet::new(),
+            allowed_fields: BTreeMap::new(),
+            default_sorts: Vec::new(),
+        }
+    }
+
+    /// Allows an exact-match filter.
+    pub fn allow_filter(mut self, name: impl Into<String>) -> Self {
+        self.allowed_filters.insert(name.into(), FilterMode::Exact);
+        self
+    }
+
+    /// Allows a partial-match filter. The integration builds the matching pattern.
+    pub fn allow_partial_filter(mut self, name: impl Into<String>) -> Self {
+        self.allowed_filters
+            .insert(name.into(), FilterMode::Partial);
+        self
+    }
+
+    /// Allows a filter handled by custom code.
+    pub fn allow_custom_filter(
+        mut self,
+        name: impl Into<String>,
+        handler: impl FilterHandler<Ctx> + 'static,
+    ) -> Self {
+        self.allowed_filters
+            .insert(name.into(), FilterMode::Custom(Arc::new(handler)));
+        self
+    }
+
+    /// Allows sorting by a column.
+    pub fn allow_sort(mut self, name: impl Into<String>) -> Self {
+        self.allowed_sorts.insert(name.into(), AllowedSort::Column);
+        self
+    }
+
+    /// Allows sorting handled by custom code.
+    pub fn allow_custom_sort(
+        mut self,
+        name: impl Into<String>,
+        handler: impl SortHandler<Ctx> + 'static,
+    ) -> Self {
+        self.allowed_sorts
+            .insert(name.into(), AllowedSort::Custom(Arc::new(handler)));
+        self
+    }
+
+    /// Allows an include path such as `posts.comments`.
+    pub fn allow_include(mut self, path: impl Into<String>) -> Self {
+        self.allowed_includes.insert(split_path(&path.into()));
+        self
+    }
+
+    /// Allows selectable fields for a named resource.
+    pub fn allow_fields<I, S>(mut self, resource: impl Into<String>, fields: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let set = self
+            .allowed_fields
+            .entry(Some(resource.into()))
+            .or_default();
+        set.extend(fields.into_iter().map(Into::into));
+        self
+    }
+
+    /// Allows selectable fields for the root resource (`fields=id,name`).
+    pub fn allow_root_fields<I, S>(mut self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let set = self.allowed_fields.entry(None).or_default();
+        set.extend(fields.into_iter().map(Into::into));
+        self
+    }
+
+    /// Sets the default sort used when the query string has no `sort`.
+    ///
+    /// The format is the same as the `sort` parameter: `name` for ascending, `-name` for
+    /// descending. Multiple sorts may be comma-separated.
+    pub fn default_sort(mut self, sort: impl Into<String>) -> Self {
+        let sort = sort.into();
+        self.default_sorts = sort
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self
+    }
+
+    /// Validates raw params against the allowlists and returns a plan.
+    pub fn resolve(
+        &self,
+        params: &RawQueryParams,
+    ) -> Result<ResolvedQueryPlan<Ctx>, QueryBuilderError> {
+        let filters = self.resolve_filters(params)?;
+        let sorts = self.resolve_sorts(params)?;
+        let includes = self.resolve_includes(params)?;
+        let fields = self.resolve_fields(params)?;
+        Ok(ResolvedQueryPlan {
+            filters,
+            sorts,
+            includes,
+            fields,
+        })
+    }
+
+    /// Parses and validates a raw query string.
+    pub fn resolve_str(&self, input: &str) -> Result<ResolvedQueryPlan<Ctx>, QueryBuilderError> {
+        let params = RawQueryParams::parse(input)?;
+        self.resolve(&params)
+    }
+
+    /// Parses and validates key/value pairs (e.g. framework query param maps).
+    pub fn resolve_pairs<I, K, V>(
+        &self,
+        pairs: I,
+    ) -> Result<ResolvedQueryPlan<Ctx>, QueryBuilderError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let params = RawQueryParams::from_pairs(pairs)?;
+        self.resolve(&params)
+    }
+
+    /// Applies only custom handlers from the plan to `ctx`.
+    ///
+    /// Exact/partial filters and column sorts are data for the integration/adapter to apply.
+    /// On `Err`, `ctx` may be partially modified if a custom handler fails mid-way (D-4). Discard
+    /// `ctx` in that case.
+    pub fn apply_custom_handlers(
+        &self,
+        ctx: &mut Ctx,
+        plan: &ResolvedQueryPlan<Ctx>,
+    ) -> Result<(), QueryBuilderError> {
+        for filter in &plan.filters {
+            if let FilterMode::Custom(handler) = &filter.mode {
+                handler.apply(ctx, &filter.field, &filter.values)?;
+            }
+        }
+        for sort in &plan.sorts {
+            if let Some(handler) = &sort.handler {
+                handler.apply(ctx, &sort.field, sort.direction);
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_filters(
+        &self,
+        params: &RawQueryParams,
+    ) -> Result<Vec<AppliedFilter<Ctx>>, QueryBuilderError> {
+        let mut out = Vec::with_capacity(params.filters.len());
+        for (name, values) in &params.filters {
+            let mode = self
+                .allowed_filters
+                .get(name)
+                .ok_or_else(|| QueryBuilderError::DisallowedFilter(name.clone()))?
+                .clone();
+            out.push(AppliedFilter {
+                field: name.clone(),
+                mode,
+                values: values.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn resolve_sorts(
+        &self,
+        params: &RawQueryParams,
+    ) -> Result<Vec<AppliedSort<Ctx>>, QueryBuilderError> {
+        let requested: Vec<String> = if params.sorts.is_empty() {
+            self.default_sorts.clone()
+        } else {
+            params.sorts.clone()
+        };
+
+        let mut out = Vec::with_capacity(requested.len());
+        for raw in &requested {
+            let (direction, name) = parse_sort(raw);
+            let allowed = self
+                .allowed_sorts
+                .get(name)
+                .ok_or_else(|| QueryBuilderError::DisallowedSort(name.to_owned()))?;
+            let handler = match allowed {
+                AllowedSort::Column => None,
+                AllowedSort::Custom(handler) => Some(Arc::clone(handler)),
+            };
+            out.push(AppliedSort {
+                field: name.to_owned(),
+                direction,
+                handler,
+            });
+        }
+        Ok(out)
+    }
+
+    fn resolve_includes(
+        &self,
+        params: &RawQueryParams,
+    ) -> Result<Vec<IncludePath>, QueryBuilderError> {
+        let mut out = Vec::with_capacity(params.includes.len());
+        for raw in &params.includes {
+            let segments = split_path(raw);
+            if !self.allowed_includes.contains(&segments) {
+                return Err(QueryBuilderError::DisallowedInclude(raw.clone()));
+            }
+            out.push(IncludePath::new(segments));
+        }
+        Ok(out)
+    }
+
+    fn resolve_fields(
+        &self,
+        params: &RawQueryParams,
+    ) -> Result<BTreeMap<Option<String>, Vec<String>>, QueryBuilderError> {
+        let mut out = BTreeMap::new();
+        for (resource, names) in &params.fields {
+            let allowed = self.allowed_fields.get(resource);
+            let mut selected = Vec::with_capacity(names.len());
+            for name in names {
+                let is_allowed = allowed.is_some_and(|set| set.contains(name));
+                if !is_allowed {
+                    return Err(QueryBuilderError::DisallowedField(name.clone()));
+                }
+                selected.push(name.clone());
+            }
+            out.insert(resource.clone(), selected);
+        }
+        Ok(out)
+    }
+}
+
+impl<Ctx> Clone for FilterMode<Ctx> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Exact => Self::Exact,
+            Self::Partial => Self::Partial,
+            Self::Custom(handler) => Self::Custom(Arc::clone(handler)),
+        }
+    }
+}
+
+fn parse_sort(raw: &str) -> (SortDirection, &str) {
+    if let Some(name) = raw.strip_prefix('-') {
+        (SortDirection::Desc, name)
+    } else {
+        (SortDirection::Asc, raw)
+    }
+}
+
+fn split_path(path: &str) -> Vec<String> {
+    path.split('.')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use crate::error::QueryBuilderError;
+    use crate::plan::{FilterMode, SortDirection};
+    use crate::query_params::RawQueryParams;
+
+    #[derive(Default)]
+    struct FakeQuery {
+        calls: Vec<String>,
+    }
+
+    struct AgeFilter;
+    impl FilterHandler<FakeQuery> for AgeFilter {
+        fn apply(
+            &self,
+            ctx: &mut FakeQuery,
+            field: &str,
+            values: &[String],
+        ) -> Result<(), QueryBuilderError> {
+            for value in values {
+                let n: i32 = value
+                    .parse()
+                    .map_err(|_| QueryBuilderError::InvalidFilterValue {
+                        filter: field.to_owned(),
+                        value: value.clone(),
+                        reason: "expected an integer".into(),
+                    })?;
+                ctx.calls.push(format!("{field}={n}"));
+            }
+            Ok(())
+        }
+    }
+
+    struct DistanceSort;
+    impl SortHandler<FakeQuery> for DistanceSort {
+        fn apply(&self, ctx: &mut FakeQuery, field: &str, direction: SortDirection) {
+            ctx.calls.push(format!("{field}:{direction:?}"));
+        }
+    }
+
+    fn params(input: &str) -> RawQueryParams {
+        RawQueryParams::parse(input).unwrap()
+    }
+
+    // RF-02.1
+    #[test]
+    fn rejects_disallowed_filter() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[role]=admin"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedFilter("role".into()));
+    }
+
+    // RF-02.2
+    #[test]
+    fn rejects_disallowed_sort_without_minus() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_sort("name")
+            .resolve(&params("sort=-created_at"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedSort("created_at".into()));
+    }
+
+    // RF-02.3
+    #[test]
+    fn rejects_disallowed_include() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_include("roles")
+            .resolve(&params("include=roles,posts.comments"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::DisallowedInclude("posts.comments".into())
+        );
+    }
+
+    // RF-02.4
+    #[test]
+    fn rejects_disallowed_field() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_fields("posts", ["id", "title"])
+            .resolve(&params("fields[posts]=id,body"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedField("body".into()));
+    }
+
+    // RF-02.5 plan contains only allowed identifiers (verified by successful resolve)
+    #[test]
+    fn plan_contains_only_allowed_identifiers() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .allow_sort("name")
+            .allow_include("roles")
+            .allow_root_fields(["id", "name"])
+            .resolve(&params(
+                "filter[status]=active&sort=-name&include=roles&fields=id,name",
+            ))
+            .unwrap();
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].field, "status");
+        assert_eq!(plan.sorts[0].field, "name");
+        assert_eq!(plan.includes[0].segments(), ["roles"]);
+        assert_eq!(plan.fields[&None], ["id", "name"]);
+    }
+
+    // RF-01.5 default sort
+    #[test]
+    fn applies_default_sort_when_absent() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_sort("name")
+            .allow_sort("created_at")
+            .default_sort("-created_at,name")
+            .resolve(&params(""))
+            .unwrap();
+        assert_eq!(plan.sorts.len(), 2);
+        assert_eq!(plan.sorts[0].field, "created_at");
+        assert_eq!(plan.sorts[0].direction, SortDirection::Desc);
+        assert_eq!(plan.sorts[1].field, "name");
+        assert_eq!(plan.sorts[1].direction, SortDirection::Asc);
+    }
+
+    #[test]
+    fn explicit_sort_ignores_default() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_sort("name")
+            .allow_sort("created_at")
+            .default_sort("-created_at")
+            .resolve(&params("sort=name"))
+            .unwrap();
+        assert_eq!(plan.sorts.len(), 1);
+        assert_eq!(plan.sorts[0].field, "name");
+        assert_eq!(plan.sorts[0].direction, SortDirection::Asc);
+    }
+
+    // RF-03.1
+    #[test]
+    fn exact_filter_keeps_values() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[status]=active,pending"))
+            .unwrap();
+        assert!(matches!(plan.filters[0].mode, FilterMode::Exact));
+        assert_eq!(plan.filters[0].values, ["active", "pending"]);
+    }
+
+    // RF-03.2
+    #[test]
+    fn partial_filter_keeps_values_for_adapter() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("name")
+            .resolve(&params("filter[name]=jo"))
+            .unwrap();
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+        assert_eq!(plan.filters[0].values, ["jo"]);
+    }
+
+    // RF-03.3 / RF-03.5
+    #[test]
+    fn custom_filter_handler_validates_values() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_filter("age", AgeFilter)
+            .resolve(&params("filter[age]=21"))
+            .unwrap();
+        let mut ctx = FakeQuery::default();
+        let FilterMode::Custom(handler) = &plan.filters[0].mode else {
+            panic!("expected custom filter");
+        };
+        handler
+            .apply(&mut ctx, &plan.filters[0].field, &plan.filters[0].values)
+            .unwrap();
+        assert_eq!(ctx.calls, ["age=21"]);
+    }
+
+    #[test]
+    fn custom_filter_handler_rejects_invalid_value() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_filter("age", AgeFilter)
+            .resolve(&params("filter[age]=abc"))
+            .unwrap();
+        let mut ctx = FakeQuery::default();
+        let FilterMode::Custom(handler) = &plan.filters[0].mode else {
+            panic!("expected custom filter");
+        };
+        let err = handler
+            .apply(&mut ctx, &plan.filters[0].field, &plan.filters[0].values)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::InvalidFilterValue {
+                filter: "age".into(),
+                value: "abc".into(),
+                reason: "expected an integer".into(),
+            }
+        );
+        assert!(ctx.calls.is_empty());
+    }
+
+    // RF-03.4
+    #[test]
+    fn custom_sort_handler_receives_direction() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_sort("distance", DistanceSort)
+            .resolve(&params("sort=-distance"))
+            .unwrap();
+        let mut ctx = FakeQuery::default();
+        let handler = plan.sorts[0].handler.as_ref().unwrap();
+        handler.apply(&mut ctx, &plan.sorts[0].field, plan.sorts[0].direction);
+        assert_eq!(ctx.calls, ["distance:Desc"]);
+    }
+
+    // RF-03.6 deterministic filter order by key
+    #[test]
+    fn filters_are_applied_in_key_order() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .allow_filter("age")
+            .allow_filter("name")
+            .resolve(&params(
+                "filter[status]=active&filter[age]=1&filter[name]=jo",
+            ))
+            .unwrap();
+        let names: Vec<&str> = plan.filters.iter().map(|f| f.field.as_str()).collect();
+        assert_eq!(names, ["age", "name", "status"]);
+    }
+
+    #[test]
+    fn sorts_preserve_request_order() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_sort("name")
+            .allow_sort("created_at")
+            .resolve(&params("sort=-created_at,name"))
+            .unwrap();
+        let names: Vec<&str> = plan.sorts.iter().map(|s| s.field.as_str()).collect();
+        assert_eq!(names, ["created_at", "name"]);
+    }
+
+    // RF-02.3 exact include match (no implicit parent)
+    #[test]
+    fn include_match_is_exact() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_include("posts.comments")
+            .resolve(&params("include=posts"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedInclude("posts".into()));
+    }
+
+    #[test]
+    fn unknown_top_level_params_are_ignored_by_builder() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("page=2&filter[status]=active&limit=10"))
+            .unwrap();
+        assert_eq!(plan.filters.len(), 1);
+    }
+
+    #[test]
+    fn root_fields_are_allowed_separately() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_root_fields(["id", "name"])
+            .resolve(&params("fields=id,name"))
+            .unwrap();
+        assert_eq!(plan.fields[&None], ["id", "name"]);
+    }
+
+    #[test]
+    fn disallowed_root_field_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_root_fields(["id"])
+            .resolve(&params("fields=id,email"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedField("email".into()));
+    }
+
+    #[test]
+    fn malformed_query_bubbles_up() {
+        let err = match RawQueryParams::parse("filter=status") {
+            Ok(_) => panic!("expected malformed"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn resolve_str_and_pairs() {
+        let builder = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .allow_sort("id")
+            .allow_root_fields(["id"]);
+        let a = builder
+            .resolve_str("filter[status]=active&sort=-id&fields=id")
+            .unwrap();
+        let b = builder
+            .resolve_pairs([
+                ("filter[status]", "active"),
+                ("sort", "-id"),
+                ("fields", "id"),
+            ])
+            .unwrap();
+        assert_eq!(a.filters[0].field, b.filters[0].field);
+        assert_eq!(a.sorts[0].field, b.sorts[0].field);
+        assert_eq!(a.fields, b.fields);
+    }
+
+    #[test]
+    fn apply_custom_handlers_runs_only_handlers() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_filter("age", AgeFilter)
+            .allow_sort("name")
+            .resolve(&params("filter[age]=21&sort=name"))
+            .unwrap();
+        let mut ctx = FakeQuery::default();
+        QueryBuilder::<FakeQuery>::new()
+            .apply_custom_handlers(&mut ctx, &plan)
+            .unwrap();
+        assert_eq!(ctx.calls, ["age=21"]);
+    }
+}
