@@ -70,5 +70,5 @@ Fase 2 del plan de releases: helpers de `includes` y `fields` en `ResolvedQueryP
 - [x] V3.1 Incluir en las notas de release las capacidades de relaciones/proyecciones y el adaptador Laravel Rust.
 - [x] V3.2 Actualizar la versión del crate y los ejemplos de instalación a `0.3.0`.
 - [x] V3.3 Ejecutar los checks de release (`fmt`, `clippy`, tests, doctests y empaquetado).
-- [ ] V3.4 Abrir el PR `release/0.3.0` hacia `main`.
+- [x] V3.4 Abrir el PR #6 (`release/0.3.0` → `main`).
 - [ ] V3.5 Mergear el PR y publicar el tag del release.
