@@ -1,0 +1,206 @@
+//! The validated structures a [`QueryBuilder`](crate::builder::QueryBuilder) produces.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::builder::{FilterHandler, SortHandler};
+
+/// The direction of a sort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    /// Ascending order.
+    Asc,
+    /// Descending order.
+    Desc,
+}
+
+/// A sort that passed the allowlist.
+pub struct AppliedSort<Ctx> {
+    /// The name of the allowed sort.
+    pub field: String,
+    /// The requested direction.
+    pub direction: SortDirection,
+    /// The handler of a custom sort; `None` sorts by the column named `field`.
+    pub handler: Option<Arc<dyn SortHandler<Ctx>>>,
+}
+
+/// How an allowed filter interprets its values.
+pub enum FilterMode<Ctx> {
+    /// Values match the column exactly.
+    Exact,
+    /// Values match the column partially; the integration builds the pattern.
+    Partial,
+    /// A handler validates the values and applies the filter itself.
+    Custom(Arc<dyn FilterHandler<Ctx>>),
+}
+
+/// A filter that passed the allowlist.
+pub struct AppliedFilter<Ctx> {
+    /// The name of the allowed filter; nested filters keep their dotted path.
+    pub field: String,
+    /// How the values are interpreted.
+    pub mode: FilterMode<Ctx>,
+    /// The values, in the order received.
+    pub values: Vec<String>,
+}
+
+/// A validated include path, split into relation names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludePath(Vec<String>);
+
+impl IncludePath {
+    /// Builds a path from its relation names, outermost first.
+    pub fn new(segments: Vec<String>) -> Self {
+        Self(segments)
+    }
+
+    /// The relation names, outermost first.
+    pub fn segments(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// The fully validated query, ready to be applied to a `Ctx`.
+pub struct ResolvedQueryPlan<Ctx> {
+    /// Filters to apply, ordered by filter name.
+    pub filters: Vec<AppliedFilter<Ctx>>,
+    /// Sorts to apply, in the order requested.
+    pub sorts: Vec<AppliedSort<Ctx>>,
+    /// Relations to eager-load.
+    pub includes: Vec<IncludePath>,
+    /// Fields to select per resource; `None` is the root resource.
+    pub fields: BTreeMap<Option<String>, Vec<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::builder::{FilterHandler, SortHandler};
+    use crate::error::QueryBuilderError;
+
+    #[derive(Default)]
+    struct FakeQuery {
+        calls: Vec<String>,
+    }
+
+    struct RecordFilter;
+
+    impl FilterHandler<FakeQuery> for RecordFilter {
+        fn apply(
+            &self,
+            ctx: &mut FakeQuery,
+            field: &str,
+            values: &[String],
+        ) -> Result<(), QueryBuilderError> {
+            ctx.calls
+                .push(format!("filter {field}={}", values.join("|")));
+            Ok(())
+        }
+    }
+
+    struct RecordSort;
+
+    impl SortHandler<FakeQuery> for RecordSort {
+        fn apply(&self, ctx: &mut FakeQuery, field: &str, direction: SortDirection) {
+            ctx.calls.push(format!("sort {field} {direction:?}"));
+        }
+    }
+
+    #[test]
+    fn applied_sort_exposes_field_and_direction() {
+        let sort = AppliedSort::<FakeQuery> {
+            field: "created_at".into(),
+            direction: SortDirection::Desc,
+            handler: None,
+        };
+        assert_eq!(sort.field, "created_at");
+        assert_eq!(sort.direction, SortDirection::Desc);
+        assert!(sort.handler.is_none());
+    }
+
+    #[test]
+    fn custom_sort_handler_receives_field_and_direction() {
+        let sort = AppliedSort {
+            field: "name".into(),
+            direction: SortDirection::Asc,
+            handler: Some(Arc::new(RecordSort)),
+        };
+        let mut ctx = FakeQuery::default();
+        if let Some(handler) = &sort.handler {
+            handler.apply(&mut ctx, &sort.field, sort.direction);
+        }
+        assert_eq!(ctx.calls, ["sort name Asc"]);
+    }
+
+    #[test]
+    fn include_path_keeps_segments_in_order() {
+        let path = IncludePath::new(vec!["posts".into(), "comments".into()]);
+        assert_eq!(path.segments(), ["posts", "comments"]);
+    }
+
+    #[test]
+    fn applied_filter_exposes_field_mode_and_values() {
+        let filter = AppliedFilter::<FakeQuery> {
+            field: "status".into(),
+            mode: FilterMode::Exact,
+            values: vec!["active".into(), "pending".into()],
+        };
+        assert_eq!(filter.field, "status");
+        assert!(matches!(filter.mode, FilterMode::Exact));
+        assert_eq!(filter.values, ["active", "pending"]);
+    }
+
+    #[test]
+    fn custom_filter_mode_applies_the_handler_to_the_context() {
+        let filter = AppliedFilter {
+            field: "status".into(),
+            mode: FilterMode::Custom(Arc::new(RecordFilter)),
+            values: vec!["active".into(), "pending".into()],
+        };
+        let mut ctx = FakeQuery::default();
+        let FilterMode::Custom(handler) = &filter.mode else {
+            panic!("expected a custom filter mode");
+        };
+        handler
+            .apply(&mut ctx, &filter.field, &filter.values)
+            .unwrap();
+        assert_eq!(ctx.calls, ["filter status=active|pending"]);
+    }
+
+    #[test]
+    fn resolved_query_plan_groups_every_section() {
+        let plan = ResolvedQueryPlan::<FakeQuery> {
+            filters: vec![AppliedFilter {
+                field: "status".into(),
+                mode: FilterMode::Partial,
+                values: vec!["act".into()],
+            }],
+            sorts: vec![AppliedSort {
+                field: "name".into(),
+                direction: SortDirection::Asc,
+                handler: None,
+            }],
+            includes: vec![IncludePath::new(vec!["roles".into()])],
+            fields: BTreeMap::from([
+                (None, vec!["id".into(), "name".into()]),
+                (Some("posts".into()), vec!["title".into()]),
+            ]),
+        };
+        assert_eq!(plan.filters.len(), 1);
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+        assert_eq!(plan.sorts[0].field, "name");
+        assert_eq!(plan.includes[0].segments(), ["roles"]);
+        assert_eq!(plan.fields[&None], ["id", "name"]);
+        assert_eq!(plan.fields[&Some("posts".to_string())], ["title"]);
+    }
+}
