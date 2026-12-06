@@ -43,7 +43,7 @@ cargo test --doc --all-features
 - [ ] T4.6 Adapter/extractor para el ORM+request real de Laravel Rust (bloqueado: falta API/ORM concreto).
 - [x] T4.10 Implementar `src/integrations/http.rs` para pares `&[(String, String)]`.
 - [x] T4.7 Decidir D-4: se mantiene el paso único (aprobado el 2026-12-05).
-- [ ] T4.9 Cubrir includes/fields por relación según entidad (bloqueado: falta API/ORM concreto).
+- [x] T4.9 Verificar en tests que `ResolvedQueryPlan` conserva includes anidados y fields por recurso, y que SeaORM resuelve el segmento raíz de un include mediante un mapeo explícito de columna. La carga/proyección de entidades relacionadas sigue siendo responsabilidad de la app; el crate no promete un loader genérico ni ausencia de N+1.
 - [x] T4.8 Verificación real DB (SQLite + Postgres docker compose) y commit.
 
 ## Release v0.1.1 — CI y documentación
@@ -62,5 +62,5 @@ Fase 1 del plan de releases. Trazabilidad: se vincula al PR de esta rama al abri
 Fase 2 del plan de releases: helpers de `includes` y `fields` en `ResolvedQueryPlan` y utilidades opcionales en `integrations::sea_orm`.
 
 - [x] V2.1 Helpers en `ResolvedQueryPlan`: `includes_root`, `includes_by_depth`, `fields_for_resource`, `root_fields`.
-- [x] V2.2 `include_column` en `integrations::sea_orm`: resuelve un `IncludePath` a una columna mapeada (carga relacional sin N+1).
+- [x] V2.2 `include_column` en `integrations::sea_orm`: resuelve el segmento raíz de un `IncludePath` a una columna mapeada; la carga relacional y su estrategia de consultas quedan en la app.
 - [x] V2.3 Verificación: `fmt`, `clippy`, `test`, `doc-test` y `postgres` en verde.

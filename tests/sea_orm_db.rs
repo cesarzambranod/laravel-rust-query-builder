@@ -83,6 +83,37 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
     assert_eq!(ids, vec![3, 2, 1]);
 }
 
+#[test]
+fn plan_keeps_relation_includes_and_fields_entity_specific() {
+    let raw = RawQueryParams::parse(
+        "include=author,author.posts&fields=id,name&fields[author]=id,name&fields[author.posts]=id,title",
+    )
+    .unwrap();
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_include("author")
+        .allow_include("author.posts")
+        .allow_root_fields(["id", "name"])
+        .allow_fields("author", ["id", "name"])
+        .allow_fields("author.posts", ["id", "title"])
+        .resolve(&raw)
+        .unwrap();
+
+    assert_eq!(plan.includes_root()[0].segments(), ["author"]);
+    assert_eq!(plan.includes_by_depth(2)[0].segments(), ["author", "posts"]);
+    assert_eq!(
+        plan.root_fields().unwrap(),
+        &["id".to_string(), "name".to_string()]
+    );
+    assert_eq!(
+        plan.fields_for_resource("author").unwrap(),
+        &["id".to_string(), "name".to_string()]
+    );
+    assert_eq!(
+        plan.fields_for_resource("author.posts").unwrap(),
+        &["id".to_string(), "title".to_string()]
+    );
+}
+
 #[tokio::test]
 async fn executes_against_sqlite() {
     let db = Database::connect("sqlite::memory:").await.unwrap();
