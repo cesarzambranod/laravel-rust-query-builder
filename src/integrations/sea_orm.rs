@@ -84,7 +84,7 @@ where
             Ok(select.filter(cond))
         }
         FilterMode::Custom(handler) => {
-            // D-4: handler validates+applies in one step; caller must discard `select` on error.
+            // Handler.validate() ran during resolve; apply() mutates. If apply() fails, discard select.
             handler.apply(&mut select, &filter.field, &filter.values)?;
             Ok(select)
         }

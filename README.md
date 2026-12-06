@@ -127,7 +127,7 @@ let select = apply_filters_and_sorts(post::Entity::find(), &plan, &PostColumns)?
 
 ```
 
-Notes: `Custom` filter/sort handlers validate+apply in one step (D-4) — discard the query on error.
+Notes: custom filter handlers can implement `validate()` (runs during `resolve`, before mutating `ctx`); `apply()` then mutates. Handlers that only implement `apply()` keep D-4 risk — discard `ctx/Select` on error.
 `apply_plan` also applies root field selection (`fields=id,name`). Includes and per-relation fields are left to the app because SeaORM relations are entity-specific.
 
 ## Quick integration shape

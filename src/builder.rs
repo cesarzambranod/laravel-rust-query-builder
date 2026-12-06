@@ -11,9 +11,15 @@ use crate::query_params::RawQueryParams;
 
 /// Validates the values of one filter and applies it to `Ctx`.
 ///
-/// A handler that rejects a value returns
-/// [`InvalidFilterValue`](QueryBuilderError::InvalidFilterValue) and leaves `ctx` untouched.
+/// Implement [`Self::validate`] to reject bad values during resolve (before any `ctx` mutation).
+/// [`Self::apply`] then performs the mutation. If you only implement `apply`, validation happens
+/// at apply time and a mid-way failure may leave `ctx` partially modified (D-4) — discard `ctx`.
 pub trait FilterHandler<Ctx>: Send + Sync {
+    /// Validates raw values before plan application. Default: accept.
+    fn validate(&self, _field: &str, _values: &[String]) -> Result<(), QueryBuilderError> {
+        Ok(())
+    }
+
     /// Applies the filter named `field` with the raw `values` from the query string.
     fn apply(&self, ctx: &mut Ctx, field: &str, values: &[String])
     -> Result<(), QueryBuilderError>;
@@ -216,6 +222,9 @@ impl<Ctx> QueryBuilder<Ctx> {
                 .get(name)
                 .ok_or_else(|| QueryBuilderError::DisallowedFilter(name.clone()))?
                 .clone();
+            if let FilterMode::Custom(handler) = &mode {
+                handler.validate(name, values)?;
+            }
             out.push(AppliedFilter {
                 field: name.clone(),
                 mode,
@@ -647,5 +656,43 @@ mod tests {
             .apply_custom_handlers(&mut ctx, &plan)
             .unwrap();
         assert_eq!(ctx.calls, ["age=21"]);
+    }
+
+    #[test]
+    fn custom_filter_validate_runs_during_resolve_before_apply() {
+        struct Validated;
+        impl FilterHandler<FakeQuery> for Validated {
+            fn validate(&self, field: &str, values: &[String]) -> Result<(), QueryBuilderError> {
+                if values.iter().any(|v| v == "bad") {
+                    return Err(QueryBuilderError::InvalidFilterValue {
+                        filter: field.to_owned(),
+                        value: "bad".into(),
+                        reason: "nope".into(),
+                    });
+                }
+                Ok(())
+            }
+            fn apply(
+                &self,
+                ctx: &mut FakeQuery,
+                field: &str,
+                values: &[String],
+            ) -> Result<(), QueryBuilderError> {
+                ctx.calls.push(format!("{field}={}", values.join(",")));
+                Ok(())
+            }
+        }
+
+        let builder = QueryBuilder::<FakeQuery>::new().allow_custom_filter("status", Validated);
+        let err = builder
+            .resolve(&params("filter[status]=bad"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+
+        let plan = builder.resolve(&params("filter[status]=ok")).unwrap();
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["status=ok"]);
     }
 }
