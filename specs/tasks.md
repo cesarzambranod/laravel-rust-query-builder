@@ -40,10 +40,10 @@ cargo test --doc --all-features
 - [x] T4.3 Verificación final (`cargo test --all-features`, clippy, fmt).
 - [x] T4.4 Adaptador SeaORM mínimo (`feature = "sea-orm"`, mapeo explícito de columnas, aplica filtros/sorts). Includes/fields quedan en la app por ser específicos de entidad.
 - [x] T4.5 Ergonomía: `RawQueryParams::from_pairs`, `QueryBuilder::resolve_str/resolve_pairs/apply_custom_handlers`, `apply_plan` (root fields) en SeaORM.
-- [ ] T4.6 Adapter/extractor para el ORM+request real de Laravel Rust (bloqueado: falta API/ORM concreto).
+- [x] T4.6 Integración opcional Laravel Rust 0.2.0: parser desde `Request::uri().query()`, filtros/sorts con `ColumnMap<Model>` y includes mediante `RelationMap<Model>` que despacha a relaciones tipadas. Fields quedan en el plan; no se proyectan en `Builder<Model>`. Ver RF-05 y D-12–D-14.
 - [x] T4.10 Implementar `src/integrations/http.rs` para pares `&[(String, String)]`.
 - [x] T4.7 Decidir D-4: se mantiene el paso único (aprobado el 2026-12-05).
-- [ ] T4.9 Cubrir includes/fields por relación según entidad (bloqueado: falta API/ORM concreto).
+- [x] T4.9 Verificar en tests que `ResolvedQueryPlan` conserva includes anidados y fields por recurso, y que SeaORM resuelve el segmento raíz de un include mediante un mapeo explícito de columna. La carga/proyección de entidades relacionadas sigue siendo responsabilidad de la app; el crate no promete un loader genérico ni ausencia de N+1.
 - [x] T4.8 Verificación real DB (SQLite + Postgres docker compose) y commit.
 
 ## Release v0.1.1 — CI y documentación
@@ -62,5 +62,13 @@ Fase 1 del plan de releases. Trazabilidad: se vincula al PR de esta rama al abri
 Fase 2 del plan de releases: helpers de `includes` y `fields` en `ResolvedQueryPlan` y utilidades opcionales en `integrations::sea_orm`.
 
 - [x] V2.1 Helpers en `ResolvedQueryPlan`: `includes_root`, `includes_by_depth`, `fields_for_resource`, `root_fields`.
-- [x] V2.2 `include_column` en `integrations::sea_orm`: resuelve un `IncludePath` a una columna mapeada (carga relacional sin N+1).
+- [x] V2.2 `include_column` en `integrations::sea_orm`: resuelve el segmento raíz de un `IncludePath` a una columna mapeada; la carga relacional y su estrategia de consultas quedan en la app.
 - [x] V2.3 Verificación: `fmt`, `clippy`, `test`, `doc-test` y `postgres` en verde.
+
+## Release v0.3.0 — Integración Laravel Rust
+
+- [x] V3.1 Incluir en las notas de release las capacidades de relaciones/proyecciones y el adaptador Laravel Rust.
+- [x] V3.2 Actualizar la versión del crate y los ejemplos de instalación a `0.3.0`.
+- [x] V3.3 Ejecutar los checks de release (`fmt`, `clippy`, tests, doctests y empaquetado).
+- [x] V3.4 Abrir el PR #6 (`release/0.3.0` → `main`).
+- [ ] V3.5 Mergear el PR y publicar el tag del release.

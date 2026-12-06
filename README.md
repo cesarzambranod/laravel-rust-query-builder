@@ -8,20 +8,32 @@ It parses HTTP query strings, validates them against explicit allowlists (deny-b
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = "0.1"
+laravel-rust-query-builder = "0.3"
 ```
 
 Optional SeaORM adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.1", features = ["sea-orm"] }
+laravel-rust-query-builder = { version = "0.3", features = ["sea-orm"] }
 sea-orm = "1"
 ```
+
+Optional Laravel Rust adapter:
+
+```toml
+[dependencies]
+laravel-rust-query-builder = { version = "0.3", features = ["laravel-rust"] }
+laravel-rust = { version = "=0.2.0", features = ["database-postgres"] }
+```
+
+Enable the database driver your application uses on `laravel-rust` (`database-postgres`,
+`database-mysql`, or `database-sqlite`).
 
 ## Features
 
 - `sea-orm` (optional): helpers to apply validated filters/sorts/root field selection to a `sea_orm::Select` (`ColumnMap`, `apply_filters_and_sorts`, `apply_plan`, typed filter helpers).
+- `laravel-rust` (optional): helpers to resolve Laravel Rust requests and apply filters/sorts and typed includes to `Builder<Model>` (`resolve_request`, `ColumnMap`, `RelationMap`).
 
 ## What it does
 
@@ -163,6 +175,74 @@ apply_typed_exact_filter_mut(&mut select, post::Column::Id, "id", values, |v| {
 })?;
 ```
 
+## Example 4: Laravel Rust model adapter
+
+Enable the `laravel-rust` feature and a database driver on the application's Laravel Rust
+dependency. Map query names to trusted expressions and dispatch include paths to generated,
+typed relations:
+
+```rust
+#[cfg(feature = "laravel-rust")]
+mod laravel_rust_example {
+    use laravel::db::{Builder, Expr, col};
+    use laravel::http::Request;
+    use laravel::model::{HasMany, model};
+    use laravel_rust_query_builder::integrations::laravel_rust::{
+        ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, resolve_request,
+    };
+    use laravel_rust_query_builder::{IncludePath, QueryBuilder};
+
+    #[model]
+    pub struct Post {
+        pub id: i64,
+        pub status: String,
+        #[has_many]
+        pub comments: HasMany<Comment>,
+    }
+
+    #[model]
+    pub struct Comment {
+        pub id: i64,
+        pub post_id: i64,
+    }
+
+    struct PostColumns;
+    impl ColumnMap<Post> for PostColumns {
+        fn column(&self, name: &str) -> Option<Expr> {
+            match name {
+                "id" => Some(col("id")),
+                "status" => Some(col("status")),
+                _ => None,
+            }
+        }
+    }
+
+    struct PostRelations;
+    impl RelationMap<Post> for PostRelations {
+        fn include(&self, query: Builder<Post>, path: &IncludePath) -> Option<Builder<Post>> {
+            match path.segments() {
+                [relation] if relation == "comments" => Some(query.with(Post::comments)),
+                _ => None,
+            }
+        }
+    }
+
+    fn resolve_posts(request: &Request) -> Result<Builder<Post>, Box<dyn std::error::Error>> {
+        let builder = QueryBuilder::<Builder<Post>>::new()
+            .allow_filter("status")
+            .allow_sort("id")
+            .allow_include("comments");
+        let plan = resolve_request(&builder, request)?;
+        let query = apply_filters_and_sorts(Post::query(), &plan, &PostColumns)?;
+        Ok(apply_includes(query, &plan, &PostRelations)?)
+    }
+}
+```
+
+`fields` remain available in the resolved plan but are not projected onto `Builder<Model>`, which
+hydrates the complete model. Use a `db::table` query and an application `FromRow` type for custom
+projections.
+
 ## Custom handlers
 
 Handlers validate/apply values against your query context type (`Ctx`). The core never executes SQL.
@@ -203,10 +283,11 @@ QueryBuilder::<FakeQuery>::new().apply_custom_handlers(&mut ctx, &plan)?; // app
 
 ## Scope & Architecture Notes
 
-- **The core is decoupled from `laravel-rust` 0.2.0 (beta).** `RawQueryParams` → `QueryBuilder` → `ResolvedQueryPlan` knows nothing about HTTP, SQL or ORMs; `Ctx` is supplied by the integration. `laravel-rust` 0.2.0 still moves its query/model API (`laravel::db` / `laravel::model`), so there is deliberately no native adapter: handlers extract key/value pairs (`RawQueryParams::from_pairs`, `integrations::http::resolve_pairs`, `integrations::laravel::resolve_pairs`) and the plan is applied to SeaORM or to the application's own query type. A native adapter can be added behind an optional feature once that API is stable.
-- **`apply_plan` projects root fields only.** `plan.includes` and `plan.fields[relation]` are validated and carried by the plan, but relation loading and per-relation projection are entity-specific in SeaORM. `apply_plan` therefore applies filters, sorts and the root projection (`fields=id,name`); includes and relation fields are consumed by the application/entity layer.
+- **The core stays framework-agnostic.** `RawQueryParams` → `QueryBuilder` → `ResolvedQueryPlan` knows nothing about HTTP, SQL or ORMs; `Ctx` is supplied by the integration. The `laravel-rust` feature adds an optional adapter without changing the dependency-free `integrations::laravel` key/value helpers. The adapter is pinned to Laravel Rust 0.2.0; applications enable the database driver they use.
+- **Laravel Rust mappings are explicit.** `resolve_request` parses the raw request URI with the core parser. `ColumnMap<Model>` must map each filter/sort name to a trusted expression; `RelationMap<Model>` dispatches exact include paths to generated typed relations. A missing mapping is an error, and user-supplied names are never interpolated into SQL identifiers.
+- **`apply_plan` projects root fields only.** `plan.includes` and `plan.fields[relation]` are validated and carried by the plan, but relation loading and per-relation projection are entity-specific in SeaORM. `include_column` maps the first include segment to an explicitly mapped root column; it does not load relations or guarantee a query count. `apply_plan` applies filters, sorts and the root projection (`fields=id,name`); the application/entity layer handles includes and relation fields with its eager-loading strategy.
 - **Custom handlers follow `validate()` + `apply()`.** `resolve()` runs every custom handler's `validate()` before a plan exists, so no `Ctx` is touched until the whole query is known to be valid; `apply()` only mutates. A handler that implements only `apply()` and fails mid-way may leave `Ctx` partially mutated: discard it. For typed SeaORM filters, `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` parse every value before mutating the `Select`.
-- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` → `422 Unprocessable Entity`. One case to watch: the SeaORM adapter reports a missing `ColumnMap` entry as `MalformedQuery`, which is a server configuration gap rather than a client error.
+- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` → `422 Unprocessable Entity`. Missing adapter mappings are configuration gaps reported as `MalformedQuery`; applications may want to log those separately from client errors.
 
 ## Development
 
@@ -217,7 +298,7 @@ cargo test --all-features
 cargo test --doc --all-features
 ```
 
-Real DB check (SeaORM adapter): SQL-building unit tests stay inline; DB execution lives in `tests/sea_orm_db.rs`.
+Real DB check (SeaORM adapter): SQL-building unit tests stay inline; DB execution lives in `tests/sea_orm_db.rs`. The Laravel Rust adapter tests use SQLite only as a development driver; application dependencies must enable their own driver.
 
 ```sh
 # SQLite (no services needed)

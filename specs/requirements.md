@@ -53,6 +53,16 @@ Referencia de comportamiento: spatie/laravel-query-builder 7.3.10 (commit `0593f
 | RF-04.3 | `InvalidFilterValue` incluye filtro, valor y motivo. |
 | RF-04.4 | Cada variante expone el contexto suficiente para que la aplicación construya una respuesta HTTP: identificador rechazado (campo, ruta o valor) y motivo. La forma de las variantes no cambia dentro de la serie `0.1.x`. |
 
+## RF-05 Integración opcional con Laravel Rust 0.2.0
+
+| ID | Criterio de aceptación |
+|---|---|
+| RF-05.1 | La feature `laravel-rust` habilita una dependencia exacta opcional en `laravel-rust = 0.2.0`; el build por defecto y el núcleo no dependen del framework. La aplicación habilita su driver; SQLite se usa solo en las dependencias de desarrollo para probar. |
+| RF-05.2 | El adaptador lee el query string crudo de `Request::uri()` y usa el parser estricto del crate; no usa `Request::query<T>()`, que es una extracción tipada con fallbacks lenientes. |
+| RF-05.3 | Filtros y sorts de `Builder<Model>` solo aceptan columnas resueltas mediante un `ColumnMap` explícito; los valores continúan como binds del query builder, nunca SQL interpolado. |
+| RF-05.4 | Los includes requieren un `RelationMap<Model>` explícito que despacha rutas permitidas a relaciones tipadas de Laravel Rust (`Builder::with`). Una ruta sin mapeo devuelve error. |
+| RF-05.5 | El adaptador no proyecta `fields` sobre `Builder<Model>`: Laravel Rust hidrata todos los campos del modelo y ese builder no expone `select`. Los fields permanecen en el plan para su uso en la capa de aplicación o una query `db::table`/`FromRow`. |
+
 ## RNF-01 Cero panics
 
 | ID | Criterio de aceptación |

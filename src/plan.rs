@@ -114,8 +114,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::builder::{FilterHandler, SortHandler};
+    use crate::builder::{FilterHandler, QueryBuilder, SortHandler};
     use crate::error::QueryBuilderError;
+    use crate::query_params::RawQueryParams;
 
     #[derive(Default)]
     struct FakeQuery {
@@ -231,5 +232,40 @@ mod tests {
         assert_eq!(plan.includes[0].segments(), ["roles"]);
         assert_eq!(plan.fields[&None], ["id", "name"]);
         assert_eq!(plan.fields[&Some("posts".to_string())], ["title"]);
+    }
+
+    #[test]
+    fn resolves_nested_includes_and_fields_for_each_resource() {
+        let raw = RawQueryParams::parse(
+            "include=author,author.posts&fields=id,name&fields[author]=id,name&fields[author.posts]=id,title",
+        )
+        .unwrap();
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_include("author")
+            .allow_include("author.posts")
+            .allow_root_fields(["id", "name"])
+            .allow_fields("author", ["id", "name"])
+            .allow_fields("author.posts", ["id", "title"])
+            .resolve(&raw)
+            .unwrap();
+
+        assert_eq!(plan.includes_root().first().unwrap().segments(), ["author"]);
+        assert_eq!(
+            plan.includes_by_depth(2).first().unwrap().segments(),
+            ["author", "posts"]
+        );
+        assert_eq!(
+            plan.root_fields().unwrap(),
+            &["id".to_string(), "name".to_string()]
+        );
+        assert_eq!(
+            plan.fields_for_resource("author").unwrap(),
+            &["id".to_string(), "name".to_string()]
+        );
+        assert_eq!(
+            plan.fields_for_resource("author.posts").unwrap(),
+            &["id".to_string(), "title".to_string()]
+        );
+        assert!(plan.fields_for_resource("posts").is_none());
     }
 }

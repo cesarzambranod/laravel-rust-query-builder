@@ -5,5 +5,9 @@ pub mod http;
 /// Dependency-free helpers for Laravel Rust (Axum) request extraction.
 pub mod laravel;
 
+/// Optional integration with Laravel Rust's typed model query builder.
+#[cfg(feature = "laravel-rust")]
+pub mod laravel_rust;
+
 #[cfg(feature = "sea-orm")]
 pub mod sea_orm;

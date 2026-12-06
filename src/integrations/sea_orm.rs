@@ -198,10 +198,10 @@ where
     Ok(())
 }
 
-/// Maps an include path to a SeaORM `Column` using the [`ColumnMap`] trait.
+/// Maps the first segment of an include path to a root-entity SeaORM `Column`.
 ///
-/// Resolves the first segment of the include path to its column so the
-/// integration can eager-load the relation without an N+1 query.
+/// The application can use this mapping while building its entity-specific eager-load query.
+/// This helper does not load related entities or guarantee a particular query count.
 pub fn include_column<M>(
     include: &IncludePath,
     map: &M,
@@ -241,6 +241,7 @@ mod tests {
         pub id: i32,
         pub status: String,
         pub name: String,
+        pub author_id: i32,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -256,6 +257,7 @@ mod tests {
                 "status" => Some(Column::Status),
                 "name" => Some(Column::Name),
                 "id" => Some(Column::Id),
+                "author" => Some(Column::AuthorId),
                 _ => None,
             }
         }
@@ -351,6 +353,31 @@ mod tests {
             .unwrap();
         let s = sql(apply_plan(Entity::find(), &plan, &Map).unwrap());
         assert!(s.contains(r#"SELECT "posts"."id", "posts"."name" FROM "posts""#));
+    }
+
+    #[test]
+    fn include_column_maps_only_the_root_segment_of_nested_paths() {
+        let include = IncludePath::new(vec!["author".into(), "posts".into()]);
+
+        assert!(matches!(
+            include_column(&include, &Map),
+            Ok(Column::AuthorId)
+        ));
+    }
+
+    #[test]
+    fn include_column_rejects_empty_or_unmapped_paths() {
+        let empty = IncludePath::new(Vec::new());
+        let unmapped = IncludePath::new(vec!["unknown".into()]);
+
+        assert!(matches!(
+            include_column(&empty, &Map),
+            Err(QueryBuilderError::MalformedQuery(_))
+        ));
+        assert!(matches!(
+            include_column(&unmapped, &Map),
+            Err(QueryBuilderError::MalformedQuery(_))
+        ));
     }
 
     #[test]
