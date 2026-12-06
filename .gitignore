@@ -29,3 +29,6 @@ specs
 # local env
 .env
 Cargo.lock
+
+# local worktrees
+.worktrees/
