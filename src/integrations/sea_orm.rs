@@ -1,0 +1,356 @@
+//! SeaORM adapter helpers.
+//!
+//! This stays small on purpose: the core produces a validated [`crate::plan::ResolvedQueryPlan`],
+//! and you map its parts to SeaORM columns/relations you trust. No SQL strings are built here.
+
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select, Value};
+
+use crate::error::QueryBuilderError;
+use crate::plan::{AppliedFilter, AppliedSort, FilterMode, ResolvedQueryPlan, SortDirection};
+
+/// Resolves an allowlisted filter/sort/field name to a SeaORM column.
+pub trait ColumnMap {
+    /// The entity whose columns are selected/filtered/sorted.
+    type Entity: EntityTrait;
+
+    /// Returns the column for `name`, or `None` if the name is not mapped.
+    fn column(&self, name: &str) -> Option<<Self::Entity as EntityTrait>::Column>;
+}
+
+/// Applies validated filters and sorts to a SeaORM `Select`.
+///
+/// Use this when you want the crate to handle exact/partial/custom filters and sorts, while you
+/// keep column mapping explicit in your code.
+pub fn apply_filters_and_sorts<M>(
+    mut select: Select<M::Entity>,
+    plan: &ResolvedQueryPlan<Select<M::Entity>>,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    for filter in &plan.filters {
+        select = apply_filter(select, filter, map)?;
+    }
+    for sort in &plan.sorts {
+        select = apply_sort(select, sort, map)?;
+    }
+    Ok(select)
+}
+
+/// Applies validated filters, sorts and root fields (`fields=id,name`) to a SeaORM `Select`.
+pub fn apply_plan<M>(
+    mut select: Select<M::Entity>,
+    plan: &ResolvedQueryPlan<Select<M::Entity>>,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    select = apply_filters_and_sorts(select, plan, map)?;
+    if let Some(fields) = plan.fields.get(&None) {
+        select = select.select_only();
+        for field in fields {
+            select = select.column(mapped_column::<M>(map, field)?);
+        }
+    }
+    Ok(select)
+}
+
+fn apply_filter<M>(
+    mut select: Select<M::Entity>,
+    filter: &AppliedFilter<Select<M::Entity>>,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    match &filter.mode {
+        FilterMode::Exact => {
+            let col = mapped_column::<M>(map, &filter.field)?;
+            let values: Vec<Value> = filter.values.iter().cloned().map(Value::from).collect();
+            let expr = match values.as_slice() {
+                [one] => col.eq(one.clone()),
+                _ => col.is_in(values),
+            };
+            Ok(select.filter(expr))
+        }
+        FilterMode::Partial => {
+            let col = mapped_column::<M>(map, &filter.field)?;
+            let mut cond = sea_orm::Condition::any();
+            for value in &filter.values {
+                cond = cond.add(col.contains(value));
+            }
+            Ok(select.filter(cond))
+        }
+        FilterMode::Custom(handler) => {
+            // Handler.validate() ran during resolve; apply() mutates. If apply() fails, discard select.
+            handler.apply(&mut select, &filter.field, &filter.values)?;
+            Ok(select)
+        }
+    }
+}
+
+fn apply_sort<M>(
+    mut select: Select<M::Entity>,
+    sort: &AppliedSort<Select<M::Entity>>,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    if let Some(handler) = &sort.handler {
+        handler.apply(&mut select, &sort.field, sort.direction);
+        return Ok(select);
+    }
+    let col = mapped_column::<M>(map, &sort.field)?;
+    let order = match sort.direction {
+        SortDirection::Asc => sea_orm::Order::Asc,
+        SortDirection::Desc => sea_orm::Order::Desc,
+    };
+    Ok(select.order_by(col, order))
+}
+
+fn mapped_column<M>(
+    map: &M,
+    name: &str,
+) -> Result<<M::Entity as EntityTrait>::Column, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    // Names were allowlisted by the builder; a missing mapping is a config gap.
+    map.column(name).ok_or_else(|| {
+        QueryBuilderError::MalformedQuery(format!("no SeaORM column mapping for `{name}`"))
+    })
+}
+
+/// Converts a plan sort direction to a SeaORM order.
+pub fn to_sea_orm_order(direction: SortDirection) -> sea_orm::Order {
+    match direction {
+        SortDirection::Asc => sea_orm::Order::Asc,
+        SortDirection::Desc => sea_orm::Order::Desc,
+    }
+}
+
+/// Applies an exact filter after validating/parsing all values.
+///
+/// This mitigates D-4 for custom handlers: parse every value first, only then mutate `select`.
+pub fn apply_typed_exact_filter<E, C, T, F>(
+    select: Select<E>,
+    column: C,
+    filter_name: &str,
+    values: &[String],
+    parser: F,
+) -> Result<Select<E>, QueryBuilderError>
+where
+    E: EntityTrait,
+    C: ColumnTrait,
+    T: Into<sea_orm::Value>,
+    F: Fn(&str) -> Result<T, String>,
+{
+    let mut parsed = Vec::with_capacity(values.len());
+    for raw in values {
+        let value = parser(raw).map_err(|reason| QueryBuilderError::InvalidFilterValue {
+            filter: filter_name.to_owned(),
+            value: raw.clone(),
+            reason,
+        })?;
+        parsed.push(value.into());
+    }
+
+    let expr = match parsed.as_slice() {
+        [one] => column.eq(one.clone()),
+        _ => column.is_in(parsed),
+    };
+    Ok(select.filter(expr))
+}
+
+/// Same as [`apply_typed_exact_filter`] but mutates a borrowed select (handler-friendly).
+pub fn apply_typed_exact_filter_mut<E, C, T, F>(
+    select: &mut Select<E>,
+    column: C,
+    filter_name: &str,
+    values: &[String],
+    parser: F,
+) -> Result<(), QueryBuilderError>
+where
+    E: EntityTrait,
+    C: ColumnTrait,
+    T: Into<sea_orm::Value>,
+    F: Fn(&str) -> Result<T, String>,
+{
+    let mut parsed = Vec::with_capacity(values.len());
+    for raw in values {
+        let value = parser(raw).map_err(|reason| QueryBuilderError::InvalidFilterValue {
+            filter: filter_name.to_owned(),
+            value: raw.clone(),
+            reason,
+        })?;
+        parsed.push(value.into());
+    }
+    let expr = match parsed.as_slice() {
+        [one] => column.eq(one.clone()),
+        _ => column.is_in(parsed),
+    };
+    *select = select.clone().filter(expr);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use crate::builder::{FilterHandler, QueryBuilder};
+    use crate::query_params::RawQueryParams;
+    use sea_orm::{DatabaseBackend, QueryTrait, entity::prelude::*};
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "posts")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub status: String,
+        pub name: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+
+    struct Map;
+    impl ColumnMap for Map {
+        type Entity = Entity;
+        fn column(&self, name: &str) -> Option<Column> {
+            match name {
+                "status" => Some(Column::Status),
+                "name" => Some(Column::Name),
+                "id" => Some(Column::Id),
+                _ => None,
+            }
+        }
+    }
+
+    fn sql(select: Select<Entity>) -> String {
+        select.build(DatabaseBackend::Postgres).to_string()
+    }
+
+    #[test]
+    fn applies_exact_partial_and_sort() {
+        let raw = RawQueryParams::parse("filter[status]=active&filter[name]=jo&sort=-id").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("status")
+            .allow_partial_filter("name")
+            .allow_sort("id")
+            .resolve(&raw)
+            .unwrap();
+
+        let q = apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap();
+        let s = sql(q);
+        assert!(s.contains("\"status\" = 'active'"));
+        assert!(s.contains("\"name\" LIKE '%jo%'"));
+        assert!(s.contains("ORDER BY \"posts\".\"id\" DESC"));
+    }
+
+    #[test]
+    fn applies_in_for_multiple_exact_values() {
+        let raw = RawQueryParams::parse("filter[status]=active,pending").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("status")
+            .resolve(&raw)
+            .unwrap();
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("\"status\" IN ('active', 'pending')"));
+    }
+
+    #[test]
+    fn custom_handler_can_mutate_select() {
+        struct NameIs;
+        impl FilterHandler<Select<Entity>> for NameIs {
+            fn apply(
+                &self,
+                ctx: &mut Select<Entity>,
+                field: &str,
+                values: &[String],
+            ) -> Result<(), QueryBuilderError> {
+                let col = match field {
+                    "name" => Column::Name,
+                    _ => return Err(QueryBuilderError::DisallowedFilter(field.into())),
+                };
+                let v = values.first().cloned().unwrap_or_default();
+                *ctx = ctx.clone().filter(col.eq(v));
+                Ok(())
+            }
+        }
+
+        let raw = RawQueryParams::parse("filter[name]=x").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_custom_filter("name", NameIs)
+            .resolve(&raw)
+            .unwrap();
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("\"name\" = 'x'"));
+    }
+
+    #[test]
+    fn missing_column_mapping_errors() {
+        let raw = RawQueryParams::parse("filter[status]=active").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("status")
+            .resolve(&raw)
+            .unwrap();
+        struct EmptyMap;
+        impl ColumnMap for EmptyMap {
+            type Entity = Entity;
+            fn column(&self, _name: &str) -> Option<Column> {
+                None
+            }
+        }
+        let err = apply_filters_and_sorts(Entity::find(), &plan, &EmptyMap)
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn applies_root_fields_selection() {
+        let raw = RawQueryParams::parse("fields=id,name").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_root_fields(["id", "name"])
+            .resolve(&raw)
+            .unwrap();
+        let s = sql(apply_plan(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains(r#"SELECT "posts"."id", "posts"."name" FROM "posts""#));
+    }
+
+    #[test]
+    fn typed_exact_filter_validates_before_mutation() {
+        let err = apply_typed_exact_filter(
+            Entity::find(),
+            Column::Id,
+            "id",
+            &["1".into(), "nope".into()],
+            |v| v.parse::<i32>().map_err(|e| e.to_string()),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+
+        let q = apply_typed_exact_filter(
+            Entity::find(),
+            Column::Id,
+            "id",
+            &["1".into(), "2".into()],
+            |v| v.parse::<i32>().map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        let s = sql(q);
+        assert!(s.contains(r#""id" IN (1, 2)"#));
+    }
+}
