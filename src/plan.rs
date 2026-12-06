@@ -72,6 +72,35 @@ pub struct ResolvedQueryPlan<Ctx> {
     pub fields: BTreeMap<Option<String>, Vec<String>>,
 }
 
+impl<Ctx> ResolvedQueryPlan<Ctx> {
+    /// Returns includes that are at root level (single segment, e.g. `"posts"`).
+    pub fn includes_root(&self) -> Vec<&IncludePath> {
+        self.includes
+            .iter()
+            .filter(|path| path.segments().len() == 1)
+            .collect()
+    }
+
+    /// Returns includes at a specific depth (number of relation segments).
+    /// Depth 1 returns `["posts"]`, depth 2 returns `["posts", "comments"]`.
+    pub fn includes_by_depth(&self, depth: usize) -> Vec<&IncludePath> {
+        self.includes
+            .iter()
+            .filter(|path| path.segments().len() == depth)
+            .collect()
+    }
+
+    /// Returns the fields selected for `resource` (as registered with `allow_fields`).
+    pub fn fields_for_resource(&self, resource: &str) -> Option<&Vec<String>> {
+        self.fields.get(&Some(resource.to_string()))
+    }
+
+    /// Returns the fields selected for the root resource (via `allow_root_fields`).
+    pub fn root_fields(&self) -> Option<&Vec<String>> {
+        self.fields.get(&None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(

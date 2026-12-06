@@ -29,7 +29,6 @@ mod tests {
         clippy::indexing_slicing
     )]
 
-    use super::*;
     use crate::{QueryBuilder, QueryBuilderError};
 
     #[test]
@@ -42,7 +41,7 @@ mod tests {
             ("sort".to_string(), "-id".to_string()),
         ];
 
-        let plan = resolve_pairs(&builder, &pairs).unwrap();
+        let plan = super::resolve_pairs(&builder, &pairs).unwrap();
         assert_eq!(plan.filters[0].values, ["active", "pending"]);
         assert_eq!(plan.sorts[0].field, "id");
     }
@@ -52,7 +51,7 @@ mod tests {
         let builder = QueryBuilder::<()>::new();
         let pairs = [("filter[status]".to_string(), "active".to_string())];
 
-        let err = resolve_pairs(&builder, &pairs).err().unwrap();
+        let err = super::resolve_pairs(&builder, &pairs).err().unwrap();
         assert_eq!(err, QueryBuilderError::DisallowedFilter("status".into()));
     }
 }
