@@ -128,6 +128,7 @@ No están en los requisitos; se añaden solo si se piden (O-5).
 | D-8 | Las claves repetidas acumulan valores en orden. | No descarta entrada en silencio ni deja ambigüedad; todos los valores pasan por las allowlists. |
 | D-9 | El crate no expone helper de código HTTP ni variantes nuevas en `0.1.x`; el mapeo `QueryBuilderError` → 400/422 vive en la aplicación y se documenta en el README y en el doc del enum. | Añadir API o variantes en un patch rompe la compatibilidad SemVer `0.1.x` (matches exhaustivos). |
 | D-10 | El adaptador SeaORM sigue reportando un `ColumnMap` incompleto como `MalformedQuery` en `0.1.x`. | Una variante propia (p. ej. `UnmappedColumn`) es un cambio incompatible; se decide en `0.2.0`. |
+| D-11 | Includes y fields relacionados se validan y transportan en el plan; la carga/proyección ORM de cada relación permanece en la app. `include_column` solo mapea el primer segmento del include a una columna explícita de la entidad raíz. | El crate no conoce los tipos de entidades relacionadas ni puede materializarlas en el `Select` tipado de SeaORM; la estrategia de eager loading debe ser elegida por la app. |
 
 ## Preguntas abiertas
 
