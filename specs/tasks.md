@@ -40,7 +40,7 @@ cargo test --doc --all-features
 - [x] T4.3 Verificación final (`cargo test --all-features`, clippy, fmt).
 - [x] T4.4 Adaptador SeaORM mínimo (`feature = "sea-orm"`, mapeo explícito de columnas, aplica filtros/sorts). Includes/fields quedan en la app por ser específicos de entidad.
 - [x] T4.5 Ergonomía: `RawQueryParams::from_pairs`, `QueryBuilder::resolve_str/resolve_pairs/apply_custom_handlers`, `apply_plan` (root fields) en SeaORM.
-- [ ] T4.6 Adapter/extractor para el ORM+request real de Laravel Rust (bloqueado: falta API/ORM concreto).
+- [x] T4.6 Integración opcional Laravel Rust 0.2.0: parser desde `Request::uri().query()`, filtros/sorts con `ColumnMap<Model>` y includes mediante `RelationMap<Model>` que despacha a relaciones tipadas. Fields quedan en el plan; no se proyectan en `Builder<Model>`. Ver RF-05 y D-12–D-14.
 - [x] T4.10 Implementar `src/integrations/http.rs` para pares `&[(String, String)]`.
 - [x] T4.7 Decidir D-4: se mantiene el paso único (aprobado el 2026-12-05).
 - [x] T4.9 Verificar en tests que `ResolvedQueryPlan` conserva includes anidados y fields por recurso, y que SeaORM resuelve el segmento raíz de un include mediante un mapeo explícito de columna. La carga/proyección de entidades relacionadas sigue siendo responsabilidad de la app; el crate no promete un loader genérico ni ausencia de N+1.
