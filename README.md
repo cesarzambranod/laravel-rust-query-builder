@@ -76,6 +76,25 @@ let _plan = QueryBuilder::<FakeQuery>::new()
 # Ok(()) }
 ```
 
+## Integrations
+
+Adapters live under `integrations/` behind feature flags (core stays ORM/HTTP-free).
+
+### Laravel Rust (request extraction)
+
+Laravel Rust handlers are Axum handlers. Extract query params as key/value pairs in your handler
+and pass them to the core (no dependency on `laravel-rust` required):
+
+```rust,ignore
+use laravel_rust_query_builder::{QueryBuilder, integrations::laravel::resolve_pairs};
+
+pub async fn index(/* extract query pairs from request */ pairs: Vec<(String, String)>) {
+    let builder = QueryBuilder::<()>::new().allow_filter("status").allow_sort("id");
+    let plan = resolve_pairs(&builder, pairs).unwrap();
+    // apply `plan` through your ORM adapter
+}
+```
+
 ## SeaORM adapter
 
 Enable the `sea-orm` feature to apply validated filters/sorts to a `sea_orm::Select`.
