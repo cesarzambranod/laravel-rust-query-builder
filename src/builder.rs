@@ -107,7 +107,10 @@ impl<Ctx> QueryBuilder<Ctx> {
 
     /// Allows an include path such as `posts.comments`.
     pub fn allow_include(mut self, path: impl Into<String>) -> Self {
-        self.allowed_includes.insert(split_path(&path.into()));
+        let path = path.into();
+        if let Ok(segments) = split_include_path(&path) {
+            self.allowed_includes.insert(segments);
+        }
         self
     }
 
@@ -246,7 +249,13 @@ impl<Ctx> QueryBuilder<Ctx> {
 
         let mut out = Vec::with_capacity(requested.len());
         for raw in &requested {
+            if raw.starts_with("--") {
+                return Err(QueryBuilderError::DisallowedSort(raw.clone()));
+            }
             let (direction, name) = parse_sort(raw);
+            if name.is_empty() {
+                return Err(QueryBuilderError::DisallowedSort(raw.clone()));
+            }
             let allowed = self
                 .allowed_sorts
                 .get(name)
@@ -270,7 +279,11 @@ impl<Ctx> QueryBuilder<Ctx> {
     ) -> Result<Vec<IncludePath>, QueryBuilderError> {
         let mut out = Vec::with_capacity(params.includes.len());
         for raw in &params.includes {
-            let segments = split_path(raw);
+            let segments = split_include_path(raw).map_err(|_| {
+                QueryBuilderError::MalformedQuery(format!(
+                    "include `{raw}` contains an empty path segment"
+                ))
+            })?;
             if !self.allowed_includes.contains(&segments) {
                 return Err(QueryBuilderError::DisallowedInclude(raw.clone()));
             }
@@ -318,11 +331,16 @@ fn parse_sort(raw: &str) -> (SortDirection, &str) {
     }
 }
 
-fn split_path(path: &str) -> Vec<String> {
-    path.split('.')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+fn split_include_path(path: &str) -> Result<Vec<String>, ()> {
+    if path.is_empty() {
+        return Err(());
+    }
+
+    let segments: Vec<String> = path.split('.').map(str::to_owned).collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return Err(());
+    }
+    Ok(segments)
 }
 
 #[cfg(test)]
@@ -584,6 +602,32 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err, QueryBuilderError::DisallowedInclude("posts".into()));
+    }
+
+    #[test]
+    fn malformed_include_paths_are_rejected_without_normalization() {
+        for input in [
+            "include=posts..comments",
+            "include=.posts",
+            "include=posts.",
+        ] {
+            let err = QueryBuilder::<FakeQuery>::new()
+                .allow_include("posts.comments")
+                .resolve(&params(input))
+                .err()
+                .unwrap();
+            assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+        }
+    }
+
+    #[test]
+    fn reject_sort_with_multiple_minus_prefixes() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_sort("-name")
+            .resolve(&params("sort=--name"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedSort("--name".into()));
     }
 
     #[test]

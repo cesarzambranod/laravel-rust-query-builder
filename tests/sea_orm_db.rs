@@ -1,4 +1,10 @@
 #![cfg(feature = "sea-orm")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use laravel_rust_query_builder::integrations::sea_orm::{ColumnMap, apply_filters_and_sorts};
 use laravel_rust_query_builder::{QueryBuilder, RawQueryParams};

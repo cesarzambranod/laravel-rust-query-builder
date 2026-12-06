@@ -37,6 +37,8 @@ sea-orm = "1"
 - Empty lists are malformed (`sort=`, `filter[status]=`, `include=`, `fields[posts]=`) -> error.
 - Malformed bracket syntax is rejected (`filter=status`, `filter[a][b]=x`, `sort[name]=asc`, etc.).
 - Includes require exact allowlist matches (allowing `posts.comments` does not implicitly allow `posts`).
+- Include paths cannot contain empty segments (`posts..comments`, `.posts`, `posts.` are malformed).
+- Sort names with multiple `-` prefixes (for example `--name`) are rejected.
 - Filter ordering is deterministic by filter key (`BTreeMap`), not request insertion order.
 
 See `specs/design.md` for the full compatibility table.
