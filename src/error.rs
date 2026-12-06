@@ -1,6 +1,11 @@
 //! The error type returned by every fallible operation in this crate.
 
 /// A query string that cannot be parsed, or that names something the allowlists forbid.
+///
+/// Every variant carries the rejected identifier (field, path or value) and a reason, and none
+/// reveals the allowlist. The crate does not pick HTTP status codes: applications typically map
+/// the `Disallowed*` variants and `MalformedQuery` to `400 Bad Request`, and `InvalidFilterValue`
+/// to `422 Unprocessable Entity`.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum QueryBuilderError {
     /// A `filter[name]` parameter whose name is not an allowed filter.
