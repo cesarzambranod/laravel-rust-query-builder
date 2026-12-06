@@ -8,14 +8,14 @@ It parses HTTP query strings, validates them against explicit allowlists (deny-b
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = "0.2"
+laravel-rust-query-builder = "0.3"
 ```
 
 Optional SeaORM adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.2", features = ["sea-orm"] }
+laravel-rust-query-builder = { version = "0.3", features = ["sea-orm"] }
 sea-orm = "1"
 ```
 
@@ -23,7 +23,7 @@ Optional Laravel Rust adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.2", features = ["laravel-rust"] }
+laravel-rust-query-builder = { version = "0.3", features = ["laravel-rust"] }
 laravel-rust = { version = "=0.2.0", features = ["database-postgres"] }
 ```
 

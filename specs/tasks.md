@@ -64,3 +64,11 @@ Fase 2 del plan de releases: helpers de `includes` y `fields` en `ResolvedQueryP
 - [x] V2.1 Helpers en `ResolvedQueryPlan`: `includes_root`, `includes_by_depth`, `fields_for_resource`, `root_fields`.
 - [x] V2.2 `include_column` en `integrations::sea_orm`: resuelve el segmento raíz de un `IncludePath` a una columna mapeada; la carga relacional y su estrategia de consultas quedan en la app.
 - [x] V2.3 Verificación: `fmt`, `clippy`, `test`, `doc-test` y `postgres` en verde.
+
+## Release v0.3.0 — Integración Laravel Rust
+
+- [x] V3.1 Incluir en las notas de release las capacidades de relaciones/proyecciones y el adaptador Laravel Rust.
+- [x] V3.2 Actualizar la versión del crate y los ejemplos de instalación a `0.3.0`.
+- [x] V3.3 Ejecutar los checks de release (`fmt`, `clippy`, tests, doctests y empaquetado).
+- [ ] V3.4 Abrir el PR `release/0.3.0` hacia `main`.
+- [ ] V3.5 Mergear el PR y publicar el tag del release.
