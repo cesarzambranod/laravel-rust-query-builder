@@ -51,6 +51,7 @@ Referencia de comportamiento: spatie/laravel-query-builder 7.3.10 (commit `0593f
 | RF-04.1 | `QueryBuilderError` tiene las variantes `DisallowedFilter`, `DisallowedSort`, `DisallowedInclude`, `DisallowedField`, `InvalidFilterValue` y `MalformedQuery`, y satisface `std::error::Error` + `Display` mediante `thiserror`. |
 | RF-04.2 | El mensaje de cada error de allowlist incluye el identificador rechazado. |
 | RF-04.3 | `InvalidFilterValue` incluye filtro, valor y motivo. |
+| RF-04.4 | Cada variante expone el contexto suficiente para que la aplicación construya una respuesta HTTP: identificador rechazado (campo, ruta o valor) y motivo. La forma de las variantes no cambia dentro de la serie `0.1.x`. |
 
 ## RNF-01 Cero panics
 
@@ -66,6 +67,15 @@ Referencia de comportamiento: spatie/laravel-query-builder 7.3.10 (commit `0593f
 | RNF-02.1 | `#![forbid(unsafe_code)]` en la raíz del crate y ningún uso de `Box<dyn Any>`. |
 | RNF-02.2 | El núcleo compila y pasa todos sus tests sin servidor HTTP ni base de datos: no hay dependencias de framework ni de ORM. |
 | RNF-02.3 | Las allowlists y los planes iteran de forma determinista: `BTreeMap`/`BTreeSet`, sin `HashMap` en el núcleo. |
+
+## RNF-03 Integración continua
+
+Se verifica con la ejecución del workflow de GitHub Actions, no con un test del crate.
+
+| ID | Criterio de aceptación |
+|---|---|
+| RNF-03.1 | Cada `push` y `pull_request` hacia `main` y `develop` ejecuta `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features` y `cargo test --doc --all-features`. |
+| RNF-03.2 | Un job levanta `postgres:16` como servicio y ejecuta `cargo test --features sea-orm` con `DATABASE_URL` apuntando a ese servicio. |
 
 ## Fuera de alcance
 
