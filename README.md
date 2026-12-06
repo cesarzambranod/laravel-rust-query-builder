@@ -1,13 +1,34 @@
 # laravel-rust-query-builder
 
-A type-safe, idiomatic Rust query builder for Laravel Rust to filter, sort, include relations, and select fields from HTTP query strings—inspired by spatie/laravel-query-builder.
+A type-safe, idiomatic Rust query builder inspired by [spatie/laravel-query-builder](https://github.com/spatie/laravel-query-builder).
+
+It parses HTTP query strings, validates them against explicit allowlists (deny-by-default), and produces a typed `ResolvedQueryPlan` that your integration applies. The core is framework/ORM/HTTP/database agnostic.
+
+## Installation
+
+```toml
+[dependencies]
+laravel-rust-query-builder = "0.1"
+```
+
+Optional SeaORM adapter:
+
+```toml
+[dependencies]
+laravel-rust-query-builder = { version = "0.1", features = ["sea-orm"] }
+sea-orm = "1"
+```
+
+## Features
+
+- `sea-orm` (optional): helpers to apply validated filters/sorts/root field selection to a `sea_orm::Select` (`ColumnMap`, `apply_filters_and_sorts`, `apply_plan`, typed filter helpers).
 
 ## What it does
 
 - Parses query strings like `filter[status]=active&sort=-created_at&include=posts.comments&fields[posts]=id,title`
 - Validates every filter/sort/include/field against explicit allowlists (deny-by-default)
-- Produces a typed `ResolvedQueryPlan` that an ORM/framework integration can apply
-- Keeps the core framework-agnostic (no HTTP server, no database, no ORM dependency)
+- Produces a typed `ResolvedQueryPlan<Ctx>` for your ORM/framework integration
+- Keeps the core free of SQL/HTTP/ORM dependencies
 
 ## Behavior notes (intentional differences vs spatie)
 
@@ -16,11 +37,13 @@ A type-safe, idiomatic Rust query builder for Laravel Rust to filter, sort, incl
 - Empty lists are malformed (`sort=`, `filter[status]=`, `include=`, `fields[posts]=`) -> error.
 - Malformed bracket syntax is rejected (`filter=status`, `filter[a][b]=x`, `sort[name]=asc`, etc.).
 - Includes require exact allowlist matches (allowing `posts.comments` does not implicitly allow `posts`).
-- Filter ordering is deterministic by filter key (BTreeMap), not request insertion order.
+- Filter ordering is deterministic by filter key (`BTreeMap`), not request insertion order.
 
 See `specs/design.md` for the full compatibility table.
 
-## Quick example
+## Example 1: core (parse -> allowlist -> plan)
+
+`RawQueryParams::parse` accepts a raw query string (with or without a leading `?`).
 
 ```rust
 use laravel_rust_query_builder::{QueryBuilder, RawQueryParams};
@@ -44,6 +67,84 @@ assert_eq!(plan.includes[0].segments(), &["posts".to_string(), "comments".to_str
 # Ok(()) }
 ```
 
+## Example 2: HTTP / framework-agnostic request extraction (Axum / Laravel Rust handlers)
+
+Laravel Rust handlers are Axum handlers. Extract query params as key/value pairs in your handler
+and pass them to the core (no dependency on `laravel-rust` required):
+
+```rust
+use laravel_rust_query_builder::{QueryBuilder, RawQueryParams, SortDirection};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let pairs = vec![
+    ("filter[status]".to_string(), "active".to_string()),
+    ("sort".to_string(), "-id".to_string()),
+];
+
+let params = RawQueryParams::from_pairs(pairs)?;
+let plan = QueryBuilder::<()>::new()
+    .allow_filter("status")
+    .allow_sort("id")
+    .resolve(&params)?;
+
+assert_eq!(plan.filters[0].field, "status");
+assert_eq!(plan.sorts[0].field, "id");
+assert!(matches!(plan.sorts[0].direction, SortDirection::Desc));
+# Ok(()) }
+```
+
+Or use the helper:
+
+```rust
+use laravel_rust_query_builder::{integrations::laravel::resolve_pairs, QueryBuilder};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let builder = QueryBuilder::<()>::new().allow_filter("status").allow_sort("id");
+let plan = resolve_pairs(&builder, vec![("filter[status]", "active"), ("sort", "-id")])?;
+assert_eq!(plan.sorts[0].field, "id");
+# Ok(()) }
+```
+
+## Example 3: SeaORM adapter
+
+Enable feature `sea-orm`. Map allowlisted names to real columns (explicit; no SQL strings built).
+
+```rust,ignore
+use laravel_rust_query_builder::integrations::sea_orm::{
+    apply_filters_and_sorts, apply_plan, apply_typed_exact_filter_mut, ColumnMap,
+};
+use sea_orm::EntityTrait;
+
+struct PostColumns;
+impl ColumnMap for PostColumns {
+    type Entity = post::Entity;
+    fn column(&self, name: &str) -> Option<post::Column> {
+        match name {
+            "id" => Some(post::Column::Id),
+            "status" => Some(post::Column::Status),
+            "created_at" => Some(post::Column::CreatedAt),
+            _ => None,
+        }
+    }
+}
+
+let plan = builder.resolve(&raw)?; // builder uses Ctx = sea_orm::Select<post::Entity>
+let select = apply_filters_and_sorts(post::Entity::find(), &plan, &PostColumns)?;
+// or apply root field selection too (fields=id,name):
+let select = apply_plan(post::Entity::find(), &plan, &PostColumns)?;
+```
+
+Typed custom-filter helper (validates/parses all values before mutating the select):
+
+```rust,ignore
+use laravel_rust_query_builder::integrations::sea_orm::apply_typed_exact_filter_mut;
+
+// inside a FilterHandler<sea_orm::Select<post::Entity>>::apply(...)
+apply_typed_exact_filter_mut(&mut select, post::Column::Id, "id", values, |v| {
+    v.parse::<i32>().map_err(|e| e.to_string())
+})?;
+```
+
 ## Custom handlers
 
 Handlers validate/apply values against your query context type (`Ctx`). The core never executes SQL.
@@ -56,7 +157,7 @@ struct FakeQuery { calls: Vec<String> }
 
 struct AgeFilter;
 impl FilterHandler<FakeQuery> for AgeFilter {
-    fn apply(&self, _ctx: &mut FakeQuery, field: &str, values: &[String]) -> Result<(), QueryBuilderError> {
+    fn validate(&self, field: &str, values: &[String]) -> Result<(), QueryBuilderError> {
         for v in values {
             v.parse::<i32>().map_err(|_| QueryBuilderError::InvalidFilterValue {
                 filter: field.to_owned(),
@@ -66,90 +167,38 @@ impl FilterHandler<FakeQuery> for AgeFilter {
         }
         Ok(())
     }
+    fn apply(&self, ctx: &mut FakeQuery, field: &str, values: &[String]) -> Result<(), QueryBuilderError> {
+        ctx.calls.push(format!("{field}={}", values.join(",")));
+        Ok(())
+    }
 }
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let raw = RawQueryParams::parse("filter[age]=21")?;
-let _plan = QueryBuilder::<FakeQuery>::new()
+let plan = QueryBuilder::<FakeQuery>::new()
     .allow_custom_filter("age", AgeFilter)
-    .resolve(&raw)?;
+    .resolve(&raw)?; // validate() runs here
+let mut ctx = FakeQuery::default();
+QueryBuilder::<FakeQuery>::new().apply_custom_handlers(&mut ctx, &plan)?; // apply() runs here
 # Ok(()) }
 ```
 
-## Integrations
+## Current scope, limitations, and known risks
 
-Adapters live under `integrations/` behind feature flags (core stays ORM/HTTP-free).
-
-### Laravel Rust (request extraction)
-
-Laravel Rust handlers are Axum handlers. Extract query params as key/value pairs in your handler
-and pass them to the core (no dependency on `laravel-rust` required):
-
-```rust,ignore
-use laravel_rust_query_builder::{QueryBuilder, integrations::laravel::resolve_pairs};
-
-pub async fn index(/* extract query pairs from request */ pairs: Vec<(String, String)>) {
-    let builder = QueryBuilder::<()>::new().allow_filter("status").allow_sort("id");
-    let plan = resolve_pairs(&builder, pairs).unwrap();
-    // apply `plan` through your ORM adapter
-}
-```
-
-## SeaORM adapter
-
-Enable the `sea-orm` feature to apply validated filters/sorts to a `sea_orm::Select`.
-
-```toml
-[dependencies]
-laravel-rust-query-builder = { version = "0.1", features = ["sea-orm"] }
-```
-
-Map allowlisted names to real columns (keep this explicit; no SQL strings are built):
-
-```rust,ignore
-use laravel_rust_query_builder::integrations::sea_orm::{apply_filters_and_sorts, ColumnMap};
-
-struct PostColumns;
-impl ColumnMap for PostColumns {
-    type Entity = post::Entity;
-    fn column(&self, name: &str) -> Option<post::Column> {
-        match name {
-            "status" => Some(post::Column::Status),
-            "created_at" => Some(post::Column::CreatedAt),
-            _ => None,
-        }
-    }
-}
-
-let plan = builder.resolve(&raw)?; // builder uses Ctx = sea_orm::Select<post::Entity>
-let select = apply_filters_and_sorts(post::Entity::find(), &plan, &PostColumns)?;
-// or: apply_plan(...) to also select root fields (fields=id,name)
-
-```
-
-Notes: custom filter handlers can implement `validate()` (runs during `resolve`, before mutating `ctx`); `apply()` then mutates. Handlers that only implement `apply()` keep D-4 risk — discard `ctx/Select` on error.
-`apply_plan` also applies root field selection (`fields=id,name`). Includes and per-relation fields are left to the app because SeaORM relations are entity-specific.
-
-## Quick integration shape
-
-```rust,ignore
-// 1) parse framework query (string or key/value pairs)
-let params = RawQueryParams::from_pairs(request.query_pairs())?;
-// 2) resolve against allowlists (deny-by-default)
-let plan = builder.resolve(&params)?;
-// 3) apply with your adapter/ORM mapping
-let query = apply_plan(MyEntity::find(), &plan, &MyColumns)?;
-```
+- **T4.6 (native `laravel-rust` 0.2.0 ORM adapter): deferred.** `laravel-rust` 0.2.0 uses its own query/model API (`laravel::db` / `laravel::model`, beta). To avoid coupling the core to a moving beta API without a single clear `Ctx`, the crate currently provides framework-agnostic request extraction via key/value pairs (`RawQueryParams::from_pairs` / `integrations::laravel::resolve_pairs`) and a SeaORM adapter. A native Laravel Rust ORM adapter can be added later behind an optional feature once the target API is fixed.
+- **Includes and per-relation `fields` in SeaORM:** the core validates allowlists and builds the plan (`plan.includes`, `plan.fields`). Relation loading/projection is entity-specific in SeaORM, so `apply_plan` applies only **root** field selection (`fields=id,name`); includes and per-relation fields are left to the application/entity layer.
+- **Custom handlers (D-4 risk):** prefer implementing `validate()` (runs during `resolve()`, before mutating `ctx`) and keep `apply()` mutation-only. If a handler only implements `apply()` and fails mid-way, the caller must discard `ctx`/`Select` (it may be partially mutated). For typed SeaORM filters, use `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` (parse/validate all values before mutation).
 
 ## Development
 
 ```sh
-cargo test
-cargo clippy -- -D warnings
 cargo fmt --check
+cargo clippy --all-features -- -D warnings
+cargo test --all-features
+cargo test --doc --all-features
 ```
 
-Real DB check (SeaORM adapter): unit tests (SQL) stay inline; DB execution lives in `tests/sea_orm_db.rs`.
+Real DB check (SeaORM adapter): SQL-building unit tests stay inline; DB execution lives in `tests/sea_orm_db.rs`.
 
 ```sh
 # SQLite (no services needed)
