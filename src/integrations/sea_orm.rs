@@ -6,7 +6,9 @@
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select, Value};
 
 use crate::error::QueryBuilderError;
-use crate::plan::{AppliedFilter, AppliedSort, FilterMode, ResolvedQueryPlan, SortDirection};
+use crate::plan::{
+    AppliedFilter, AppliedSort, FilterMode, IncludePath, ResolvedQueryPlan, SortDirection,
+};
 
 /// Resolves an allowlisted filter/sort/field name to a SeaORM column.
 pub trait ColumnMap {
@@ -194,6 +196,28 @@ where
     };
     *select = select.clone().filter(expr);
     Ok(())
+}
+
+/// Maps an include path to a SeaORM `Column` using the [`ColumnMap`] trait.
+///
+/// Resolves the first segment of the include path to its column so the
+/// integration can eager-load the relation without an N+1 query.
+pub fn include_column<M>(
+    include: &IncludePath,
+    map: &M,
+) -> Result<<M::Entity as EntityTrait>::Column, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    let first = include
+        .segments()
+        .first()
+        .ok_or_else(|| QueryBuilderError::MalformedQuery("empty include path".to_string()))?;
+    map.column(first).ok_or_else(|| {
+        QueryBuilderError::MalformedQuery(format!(
+            "no SeaORM column mapping for include segment `{first}`"
+        ))
+    })
 }
 
 #[cfg(test)]

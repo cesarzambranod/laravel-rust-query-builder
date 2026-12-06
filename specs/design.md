@@ -126,6 +126,8 @@ No están en los requisitos; se añaden solo si se piden (O-5).
 | D-6 | Mensajes de error y documentación del código en inglés; especificaciones en español. | El README ya está en inglés y es la convención de un crate open source. |
 | D-7 | Decodificación de formulario con el crate `form_urlencoded`. | Es el decodificador estándar de query strings (`+`, `%XX`, UTF-8 inválido sin panic); evita escribir a mano un decodificador de porcentajes. |
 | D-8 | Las claves repetidas acumulan valores en orden. | No descarta entrada en silencio ni deja ambigüedad; todos los valores pasan por las allowlists. |
+| D-9 | El crate no expone helper de código HTTP ni variantes nuevas en `0.1.x`; el mapeo `QueryBuilderError` → 400/422 vive en la aplicación y se documenta en el README y en el doc del enum. | Añadir API o variantes en un patch rompe la compatibilidad SemVer `0.1.x` (matches exhaustivos). |
+| D-10 | El adaptador SeaORM sigue reportando un `ColumnMap` incompleto como `MalformedQuery` en `0.1.x`. | Una variante propia (p. ej. `UnmappedColumn`) es un cambio incompatible; se decide en `0.2.0`. |
 
 ## Preguntas abiertas
 
@@ -136,3 +138,5 @@ No están en los requisitos; se añaden solo si se piden (O-5).
 - [x] O-5 Funciones de spatie no portadas: ninguna entra en el alcance (aprobado el 2026-12-05).
 - [ ] ¿Qué ORM y qué extractor usa Laravel Rust? Determina el adaptador de la Fase 4; el núcleo no depende de la respuesta.
 - [x] Validar el plan completo antes de tocar `Ctx`: no, se mantiene D-4 (aprobado el 2026-12-05).
+- [ ] ¿`DisallowedField` debe incluir el recurso (`fields[posts]`)? Hoy solo lleva el nombre del campo; cambiarlo rompe la variante. Candidato para `0.2.0`.
+- [ ] ¿Variante propia para el mapping de columna faltante en SeaORM? Hoy es `MalformedQuery`, que la aplicación mapea a 400 aunque es un fallo de configuración del servidor (D-10). Candidato para `0.2.0`.
