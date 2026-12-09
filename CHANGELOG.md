@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 - 2026-12-09
+
+### Added
+
+- Typed pagination via `page[number]` and `page[size]`; `RawQueryParams` exposes `PageRequest`
+  with values validated as positive integers.
+- `QueryBuilder::allow_pagination`, `default_page_size` and `max_page_size`; pagination stays
+  denied by default.
+- `ResolvedQueryPlan::pagination` (`ResolvedPagination` with `page`, `per_page` and `offset()`).
+- SeaORM `apply_pagination` and `LIMIT`/`OFFSET` support in `apply_plan`.
+- Laravel Rust `apply_pagination` using `Builder::limit`/`offset`.
+- `DisallowedPagination` and `InvalidPaginationValue` errors.
+
 ## 0.4.1 - 2026-12-09
 
 ### Changed
