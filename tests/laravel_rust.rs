@@ -15,7 +15,9 @@ use laravel_rust_query_builder::integrations::laravel_rust::{
     ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_pagination,
     resolve_request,
 };
-use laravel_rust_query_builder::{QueryBuilder, QueryBuilderError};
+use laravel_rust_query_builder::{
+    QueryBuilder, QueryBuilderError, ResolvedPagination, ResolvedQueryPlan,
+};
 
 #[model]
 pub struct User {
@@ -159,6 +161,26 @@ fn applies_pagination_limit_and_offset() {
 
     assert!(debug.contains("limit: Some(10)"));
     assert!(debug.contains("offset: Some(20)"));
+}
+
+#[test]
+fn pagination_clamps_values_beyond_the_representable_range() {
+    let plan = ResolvedQueryPlan {
+        filters: Vec::new(),
+        sorts: Vec::new(),
+        includes: Vec::new(),
+        fields: std::collections::BTreeMap::new(),
+        pagination: Some(ResolvedPagination {
+            page: usize::MAX,
+            per_page: usize::MAX,
+        }),
+    };
+
+    let query = apply_pagination(User::query(), &plan);
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains(&format!("limit: Some({})", i64::MAX)));
+    assert!(debug.contains(&format!("offset: Some({})", i64::MAX)));
 }
 
 #[test]
