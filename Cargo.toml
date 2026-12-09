@@ -2,6 +2,7 @@
 name = "laravel-rust-query-builder"
 version = "0.5.1"
 edition = "2024"
+rust-version = "1.85"
 description = "Type-safe, allowlist-driven query building from HTTP query strings for Laravel Rust"
 license = "MIT"
 readme = "README.md"
