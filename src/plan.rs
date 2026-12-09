@@ -268,4 +268,33 @@ mod tests {
         );
         assert!(plan.fields_for_resource("posts").is_none());
     }
+
+    #[test]
+    fn duplicate_includes_and_fields_keep_first_occurrence_order() {
+        let raw = RawQueryParams::parse(
+            "include=author,author,author.posts,author.posts&fields=id,name,id&fields[author]=id,name,id",
+        )
+        .unwrap();
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_include("author")
+            .allow_include("author.posts")
+            .allow_root_fields(["id", "name"])
+            .allow_fields("author", ["id", "name"])
+            .resolve(&raw)
+            .unwrap();
+
+        assert_eq!(plan.includes.len(), 2);
+        assert_eq!(plan.includes[0].segments(), ["author"]);
+        assert_eq!(plan.includes[1].segments(), ["author", "posts"]);
+        assert_eq!(plan.includes_root().len(), 1);
+        assert_eq!(plan.includes_by_depth(2).len(), 1);
+        assert_eq!(
+            plan.root_fields().unwrap(),
+            &["id".to_string(), "name".to_string()]
+        );
+        assert_eq!(
+            plan.fields_for_resource("author").unwrap(),
+            &["id".to_string(), "name".to_string()]
+        );
+    }
 }

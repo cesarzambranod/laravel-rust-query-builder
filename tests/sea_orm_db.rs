@@ -7,7 +7,7 @@
 )]
 
 use laravel_rust_query_builder::integrations::sea_orm::{ColumnMap, apply_filters_and_sorts};
-use laravel_rust_query_builder::{QueryBuilder, RawQueryParams};
+use laravel_rust_query_builder::{QueryBuilder, QueryBuilderError, RawQueryParams};
 use sea_orm::{Database, Schema, Select, entity::prelude::*};
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -34,6 +34,14 @@ impl ColumnMap for Map {
             "id" => Some(Column::Id),
             _ => None,
         }
+    }
+}
+
+struct EmptyMap;
+impl ColumnMap for EmptyMap {
+    type Entity = Entity;
+    fn column(&self, _name: &str) -> Option<Column> {
+        None
     }
 }
 
@@ -81,6 +89,19 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
         .unwrap();
     let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![3, 2, 1]);
+
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_filter("status")
+        .resolve_str("filter[status]=active")
+        .unwrap();
+    let err = apply_filters_and_sorts(Entity::find(), &plan, &EmptyMap).unwrap_err();
+    assert!(matches!(
+        err,
+        QueryBuilderError::UnmappedColumn {
+            column,
+            operation,
+        } if column == "status" && operation == "filter"
+    ));
 }
 
 #[test]

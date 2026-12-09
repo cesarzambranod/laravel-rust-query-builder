@@ -4,8 +4,8 @@
 ///
 /// Every variant carries the rejected identifier (field, path or value) and a reason, and none
 /// reveals the allowlist. The crate does not pick HTTP status codes: applications typically map
-/// the `Disallowed*` variants and `MalformedQuery` to `400 Bad Request`, and `InvalidFilterValue`
-/// to `422 Unprocessable Entity`.
+/// the `Disallowed*` variants and `MalformedQuery` to `400 Bad Request`, `InvalidFilterValue`
+/// to `422 Unprocessable Entity`, and `UnmappedColumn` to `500 Internal Server Error`.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum QueryBuilderError {
     /// A `filter[name]` parameter whose name is not an allowed filter.
@@ -18,8 +18,24 @@ pub enum QueryBuilderError {
     #[error("include `{0}` is not allowed")]
     DisallowedInclude(String),
     /// A `fields` entry whose name is not an allowed field.
-    #[error("field `{0}` is not allowed")]
-    DisallowedField(String),
+    #[error(
+        "field `{field}` is not allowed for {context}",
+        context = resource_context(.resource)
+    )]
+    DisallowedField {
+        /// The rejected field name.
+        field: String,
+        /// The resource named by `fields[resource]`; `None` is the root resource.
+        resource: Option<String>,
+    },
+    /// An allowlisted column that the adapter's `ColumnMap` does not map.
+    #[error("column `{column}` has no mapping for {operation}")]
+    UnmappedColumn {
+        /// The column or include segment that has no mapping.
+        column: String,
+        /// The adapter operation that required the mapping.
+        operation: String,
+    },
     /// A filter value that its handler rejected.
     #[error("invalid value `{value}` for filter `{filter}`: {reason}")]
     InvalidFilterValue {
@@ -33,6 +49,13 @@ pub enum QueryBuilderError {
     /// A query string that could not be parsed.
     #[error("malformed query: {0}")]
     MalformedQuery(String),
+}
+
+fn resource_context(resource: &Option<String>) -> String {
+    match resource {
+        Some(resource) => format!("resource `{resource}`"),
+        None => "the root resource".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -60,9 +83,27 @@ mod tests {
     }
 
     #[test]
-    fn disallowed_field_names_the_field() {
-        let err = QueryBuilderError::DisallowedField("title".into());
-        assert_eq!(err.to_string(), "field `title` is not allowed");
+    fn disallowed_field_names_the_root_resource() {
+        let err = QueryBuilderError::DisallowedField {
+            field: "title".into(),
+            resource: None,
+        };
+        assert_eq!(
+            err.to_string(),
+            "field `title` is not allowed for the root resource"
+        );
+    }
+
+    #[test]
+    fn disallowed_field_names_the_resource() {
+        let err = QueryBuilderError::DisallowedField {
+            field: "title".into(),
+            resource: Some("posts".into()),
+        };
+        assert_eq!(
+            err.to_string(),
+            "field `title` is not allowed for resource `posts`"
+        );
     }
 
     #[test]
@@ -76,6 +117,15 @@ mod tests {
             err.to_string(),
             "invalid value `abc` for filter `age`: expected an integer"
         );
+    }
+
+    #[test]
+    fn unmapped_column_names_column_and_operation() {
+        let err = QueryBuilderError::UnmappedColumn {
+            column: "status".into(),
+            operation: "filter".into(),
+        };
+        assert_eq!(err.to_string(), "column `status` has no mapping for filter");
     }
 
     #[test]
