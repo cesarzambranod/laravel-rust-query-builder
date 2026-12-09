@@ -109,16 +109,21 @@ impl RawQueryParams {
             ));
         }
         if let Some(name) = parse_bracket_key(key, PAGE_PREFIX, "page")? {
-            let parsed = parse_page_value(&name, value)?;
-            let page = self.page.get_or_insert_with(PageRequest::default);
-            let slot = match name.as_str() {
-                "number" => &mut page.number,
-                "size" => &mut page.size,
+            let is_number = match name.as_str() {
+                "number" => true,
+                "size" => false,
                 _ => {
                     return Err(QueryBuilderError::MalformedQuery(format!(
                         "`page[{name}]` is not a valid pagination parameter"
                     )));
                 }
+            };
+            let parsed = parse_page_value(&name, value)?;
+            let page = self.page.get_or_insert_with(PageRequest::default);
+            let slot = if is_number {
+                &mut page.number
+            } else {
+                &mut page.size
             };
             if slot.replace(parsed).is_some() {
                 return Err(QueryBuilderError::MalformedQuery(format!(
@@ -501,6 +506,14 @@ mod tests {
         ));
         assert!(matches!(
             parse_err("page[a][b]=1"),
+            QueryBuilderError::MalformedQuery(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_pagination_keys_with_non_numeric_values() {
+        assert!(matches!(
+            parse_err("page[foo]=abc"),
             QueryBuilderError::MalformedQuery(_)
         ));
     }
