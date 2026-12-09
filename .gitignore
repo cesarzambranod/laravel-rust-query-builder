@@ -27,5 +27,8 @@ rustc-ice-*.txt
 .env
 Cargo.lock
 
+# local specifications (public scope lives in GitHub issues)
+specs/
+
 # local worktrees
 .worktrees/
