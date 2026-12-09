@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 - 2026-12-09
+
+### Changed
+
+- `DisallowedField` now carries the optional resource (`None` for root, `Some("posts")` for
+  `fields[posts]`) so applications can return precise 400 responses.
+- SeaORM reports allowlisted columns without a `ColumnMap` entry as `UnmappedColumn` instead of
+  `MalformedQuery`, with the failing operation (filter, sort, root field selection or include).
+- Duplicate includes and fields are de-duplicated keeping the first occurrence in request order.
+
+### Breaking
+
+- `DisallowedField` changed from a tuple variant to a struct variant.
+
 ## 0.3.0 - 2026-12-06
 
 ### Added

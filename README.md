@@ -8,14 +8,14 @@ It parses HTTP query strings, validates them against explicit allowlists (deny-b
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = "0.3"
+laravel-rust-query-builder = "0.4"
 ```
 
 Optional SeaORM adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.3", features = ["sea-orm"] }
+laravel-rust-query-builder = { version = "0.4", features = ["sea-orm"] }
 sea-orm = "1"
 ```
 
@@ -23,7 +23,7 @@ Optional Laravel Rust adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.3", features = ["laravel-rust"] }
+laravel-rust-query-builder = { version = "0.4", features = ["laravel-rust"] }
 laravel-rust = { version = "=0.2.0", features = ["database-postgres"] }
 ```
 
@@ -51,6 +51,7 @@ Enable the database driver your application uses on `laravel-rust` (`database-po
 - Includes require exact allowlist matches (allowing `posts.comments` does not implicitly allow `posts`).
 - Include paths cannot contain empty segments (`posts..comments`, `.posts`, `posts.` are malformed).
 - Sort names with multiple `-` prefixes (for example `--name`) are rejected.
+- Repeated includes and fields are de-duplicated keeping the first occurrence, in request order.
 - Filter ordering is deterministic by filter key (`BTreeMap`), not request insertion order.
 
 ## Example 1: core (parse -> allowlist -> plan)
@@ -285,7 +286,7 @@ QueryBuilder::<FakeQuery>::new().apply_custom_handlers(&mut ctx, &plan)?; // app
 - **Laravel Rust mappings are explicit.** `resolve_request` parses the raw request URI with the core parser. `ColumnMap<Model>` must map each filter/sort name to a trusted expression; `RelationMap<Model>` dispatches exact include paths to generated typed relations. A missing mapping is an error, and user-supplied names are never interpolated into SQL identifiers.
 - **`apply_plan` projects root fields only.** `plan.includes` and `plan.fields[relation]` are validated and carried by the plan, but relation loading and per-relation projection are entity-specific in SeaORM. `include_column` maps the first include segment to an explicitly mapped root column; it does not load relations or guarantee a query count. `apply_plan` applies filters, sorts and the root projection (`fields=id,name`); the application/entity layer handles includes and relation fields with its eager-loading strategy.
 - **Custom handlers follow `validate()` + `apply()`.** `resolve()` runs every custom handler's `validate()` before a plan exists, so no `Ctx` is touched until the whole query is known to be valid; `apply()` only mutates. A handler that implements only `apply()` and fails mid-way may leave `Ctx` partially mutated: discard it. For typed SeaORM filters, `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` parse every value before mutating the `Select`.
-- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` → `422 Unprocessable Entity`. Missing adapter mappings are configuration gaps reported as `MalformedQuery`; applications may want to log those separately from client errors.
+- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` → `422 Unprocessable Entity`, and `UnmappedColumn` → `500 Internal Server Error`. `DisallowedField` includes the root or named resource (`fields[posts]`). SeaORM reports a missing `ColumnMap` entry as `UnmappedColumn`; treat it as a server configuration bug, not client input.
 
 ## Development
 
