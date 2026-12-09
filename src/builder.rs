@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, IncludePath, ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedSort, FilterMode, IncludePath, ResolvedPagination, ResolvedQueryPlan,
+    SortDirection,
 };
 use crate::query_params::RawQueryParams;
 
@@ -44,6 +45,9 @@ pub struct QueryBuilder<Ctx> {
     allowed_includes: BTreeSet<Vec<String>>,
     allowed_fields: BTreeMap<Option<String>, BTreeSet<String>>,
     default_sorts: Vec<String>,
+    pagination_enabled: bool,
+    default_page_size: Option<usize>,
+    max_page_size: Option<usize>,
 }
 
 impl<Ctx> Default for QueryBuilder<Ctx> {
@@ -61,6 +65,9 @@ impl<Ctx> QueryBuilder<Ctx> {
             allowed_includes: BTreeSet::new(),
             allowed_fields: BTreeMap::new(),
             default_sorts: Vec::new(),
+            pagination_enabled: false,
+            default_page_size: None,
+            max_page_size: None,
         }
     }
 
@@ -154,6 +161,28 @@ impl<Ctx> QueryBuilder<Ctx> {
         self
     }
 
+    /// Enables `page[number]`/`page[size]`; pagination is denied by default.
+    pub fn allow_pagination(mut self) -> Self {
+        self.pagination_enabled = true;
+        self
+    }
+
+    /// Sets the page size used when `page[size]` is omitted, and enables pagination.
+    ///
+    /// A size of `0` is ignored because page sizes must be positive.
+    pub fn default_page_size(mut self, size: usize) -> Self {
+        self.default_page_size = (size > 0).then_some(size);
+        self.pagination_enabled = true;
+        self
+    }
+
+    /// Caps `page[size]`, and enables pagination.
+    pub fn max_page_size(mut self, size: usize) -> Self {
+        self.max_page_size = Some(size);
+        self.pagination_enabled = true;
+        self
+    }
+
     /// Validates raw params against the allowlists and returns a plan.
     pub fn resolve(
         &self,
@@ -163,11 +192,13 @@ impl<Ctx> QueryBuilder<Ctx> {
         let sorts = self.resolve_sorts(params)?;
         let includes = self.resolve_includes(params)?;
         let fields = self.resolve_fields(params)?;
+        let pagination = self.resolve_pagination(params)?;
         Ok(ResolvedQueryPlan {
             filters,
             sorts,
             includes,
             fields,
+            pagination,
         })
     }
 
@@ -293,6 +324,45 @@ impl<Ctx> QueryBuilder<Ctx> {
             }
         }
         Ok(out)
+    }
+
+    fn resolve_pagination(
+        &self,
+        params: &RawQueryParams,
+    ) -> Result<Option<ResolvedPagination>, QueryBuilderError> {
+        let Some(request) = params.page else {
+            return Ok(if self.pagination_enabled {
+                self.default_page_size
+                    .map(|per_page| ResolvedPagination { page: 1, per_page })
+            } else {
+                None
+            });
+        };
+        if !self.pagination_enabled {
+            return Err(QueryBuilderError::DisallowedPagination);
+        }
+
+        let page = request.number.unwrap_or(1);
+        let per_page = match request.size.or(self.default_page_size) {
+            Some(size) => size,
+            None => {
+                return Err(QueryBuilderError::InvalidPaginationValue {
+                    parameter: "page[size]".into(),
+                    value: String::new(),
+                    reason: "requires page[size] or a default page size".into(),
+                });
+            }
+        };
+        if let Some(max) = self.max_page_size
+            && per_page > max
+        {
+            return Err(QueryBuilderError::InvalidPaginationValue {
+                parameter: "page[size]".into(),
+                value: per_page.to_string(),
+                reason: format!("exceeds the maximum page size of {max}"),
+            });
+        }
+        Ok(Some(ResolvedPagination { page, per_page }))
     }
 
     fn resolve_fields(
@@ -649,7 +719,7 @@ mod tests {
     fn unknown_top_level_params_are_ignored_by_builder() {
         let plan = QueryBuilder::<FakeQuery>::new()
             .allow_filter("status")
-            .resolve(&params("page=2&filter[status]=active&limit=10"))
+            .resolve(&params("limit=10&offset=5&filter[status]=active"))
             .unwrap();
         assert_eq!(plan.filters.len(), 1);
     }
@@ -721,6 +791,148 @@ mod tests {
             .apply_custom_handlers(&mut ctx, &plan)
             .unwrap();
         assert_eq!(ctx.calls, ["age=21"]);
+    }
+
+    #[test]
+    fn pagination_is_denied_by_default() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .resolve(&params("page[number]=2&page[size]=10"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedPagination);
+    }
+
+    #[test]
+    fn resolves_page_number_and_size() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .resolve(&params("page[number]=2&page[size]=15"))
+            .unwrap();
+        let pagination = plan.pagination.unwrap();
+        assert_eq!(pagination.page, 2);
+        assert_eq!(pagination.per_page, 15);
+        assert_eq!(pagination.offset(), 15);
+    }
+
+    #[test]
+    fn page_defaults_to_one() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .resolve(&params("page[size]=10"))
+            .unwrap();
+        let pagination = plan.pagination.unwrap();
+        assert_eq!(pagination.page, 1);
+        assert_eq!(pagination.per_page, 10);
+        assert_eq!(pagination.offset(), 0);
+    }
+
+    #[test]
+    fn size_defaults_from_the_builder() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .default_page_size(25)
+            .resolve(&params("page[number]=3"))
+            .unwrap();
+        let pagination = plan.pagination.unwrap();
+        assert_eq!(pagination.page, 3);
+        assert_eq!(pagination.per_page, 25);
+        assert_eq!(pagination.offset(), 50);
+    }
+
+    #[test]
+    fn default_page_size_applies_without_page_parameters() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .default_page_size(25)
+            .resolve(&params(""))
+            .unwrap();
+        let pagination = plan.pagination.unwrap();
+        assert_eq!(pagination.page, 1);
+        assert_eq!(pagination.per_page, 25);
+    }
+
+    #[test]
+    fn no_page_parameters_and_no_default_leave_pagination_unset() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .resolve(&params(""))
+            .unwrap();
+        assert!(plan.pagination.is_none());
+    }
+
+    #[test]
+    fn pagination_configuration_enables_pagination() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .max_page_size(20)
+            .resolve(&params("page[size]=20"))
+            .unwrap();
+        assert_eq!(plan.pagination.unwrap().per_page, 20);
+    }
+
+    #[test]
+    fn rejects_page_size_above_the_maximum() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .max_page_size(50)
+            .resolve(&params("page[size]=51"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::InvalidPaginationValue {
+                parameter: "page[size]".into(),
+                value: "51".into(),
+                reason: "exceeds the maximum page size of 50".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn accepts_page_size_at_the_maximum() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .max_page_size(50)
+            .resolve(&params("page[size]=50"))
+            .unwrap();
+        assert_eq!(plan.pagination.unwrap().per_page, 50);
+    }
+
+    #[test]
+    fn page_number_without_size_or_default_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .resolve(&params("page[number]=2"))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            QueryBuilderError::InvalidPaginationValue { parameter, .. }
+                if parameter == "page[size]"
+        ));
+    }
+
+    #[test]
+    fn offset_saturates_instead_of_overflowing() {
+        let max = usize::MAX;
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .resolve_str(&format!("page[number]={max}&page[size]={max}"))
+            .unwrap();
+        assert_eq!(plan.pagination.unwrap().offset(), usize::MAX);
+    }
+
+    #[test]
+    fn pagination_coexists_with_filters_and_sorts() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .allow_sort("id")
+            .allow_pagination()
+            .resolve(&params(
+                "filter[status]=active&sort=-id&page[number]=2&page[size]=5",
+            ))
+            .unwrap();
+        assert_eq!(plan.filters[0].field, "status");
+        assert_eq!(plan.sorts[0].field, "id");
+        assert_eq!(plan.pagination.unwrap().offset(), 5);
     }
 
     #[test]

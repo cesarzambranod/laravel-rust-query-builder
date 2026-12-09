@@ -46,6 +46,19 @@ pub enum QueryBuilderError {
         /// Why the handler rejected it.
         reason: String,
     },
+    /// A `page[...]` parameter when the builder did not enable pagination.
+    #[error("pagination is not allowed")]
+    DisallowedPagination,
+    /// A `page[...]` value that is empty, non-numeric, zero or too large.
+    #[error("invalid value `{value}` for pagination `{parameter}`: {reason}")]
+    InvalidPaginationValue {
+        /// The rejected parameter, such as `page[size]`.
+        parameter: String,
+        /// The rejected value, empty when it was omitted.
+        value: String,
+        /// Why the value was rejected.
+        reason: String,
+    },
     /// A query string that could not be parsed.
     #[error("malformed query: {0}")]
     MalformedQuery(String),
@@ -126,6 +139,25 @@ mod tests {
             operation: "filter".into(),
         };
         assert_eq!(err.to_string(), "column `status` has no mapping for filter");
+    }
+
+    #[test]
+    fn disallowed_pagination_explains_the_default() {
+        let err = QueryBuilderError::DisallowedPagination;
+        assert_eq!(err.to_string(), "pagination is not allowed");
+    }
+
+    #[test]
+    fn invalid_pagination_value_names_parameter_value_and_reason() {
+        let err = QueryBuilderError::InvalidPaginationValue {
+            parameter: "page[size]".into(),
+            value: "0".into(),
+            reason: "must be a positive integer".into(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "invalid value `0` for pagination `page[size]`: must be a positive integer"
+        );
     }
 
     #[test]
