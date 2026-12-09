@@ -6,7 +6,9 @@
     clippy::indexing_slicing
 )]
 
-use laravel_rust_query_builder::integrations::sea_orm::{ColumnMap, apply_filters_and_sorts};
+use laravel_rust_query_builder::integrations::sea_orm::{
+    ColumnMap, apply_filters_and_sorts, apply_plan,
+};
 use laravel_rust_query_builder::{QueryBuilder, QueryBuilderError, RawQueryParams};
 use sea_orm::{Database, Schema, Select, entity::prelude::*};
 
@@ -89,6 +91,19 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
         .unwrap();
     let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![3, 2, 1]);
+
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_sort("id")
+        .allow_pagination()
+        .resolve_str("sort=id&page[number]=2&page[size]=1")
+        .unwrap();
+    let rows = apply_plan(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![2]);
 
     let plan = QueryBuilder::<Select<Entity>>::new()
         .allow_filter("status")

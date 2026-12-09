@@ -56,7 +56,20 @@ where
             select = select.column(mapped_column::<M>(map, field, "root field selection")?);
         }
     }
-    Ok(select)
+    Ok(apply_pagination(select, plan))
+}
+
+/// Applies the plan's validated `page[number]`/`page[size]` as `LIMIT`/`OFFSET`.
+pub fn apply_pagination<E>(select: Select<E>, plan: &ResolvedQueryPlan<Select<E>>) -> Select<E>
+where
+    E: EntityTrait,
+{
+    let Some(pagination) = plan.pagination else {
+        return select;
+    };
+    select
+        .limit(u64::try_from(pagination.per_page).unwrap_or(u64::MAX))
+        .offset(u64::try_from(pagination.offset()).unwrap_or(u64::MAX))
 }
 
 fn apply_filter<M>(
@@ -396,6 +409,29 @@ mod tests {
             .unwrap();
         let s = sql(apply_plan(Entity::find(), &plan, &Map).unwrap());
         assert!(s.contains(r#"SELECT "posts"."id", "posts"."name" FROM "posts""#));
+    }
+
+    #[test]
+    fn apply_plan_applies_pagination_limit_and_offset() {
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_pagination()
+            .resolve_str("page[number]=3&page[size]=10")
+            .unwrap();
+
+        let s = sql(apply_plan(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("LIMIT 10"));
+        assert!(s.contains("OFFSET 20"));
+    }
+
+    #[test]
+    fn apply_pagination_without_a_plan_is_a_no_op() {
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .resolve_str("")
+            .unwrap();
+
+        let s = sql(apply_pagination(Entity::find(), &plan));
+        assert!(!s.contains("LIMIT"));
+        assert!(!s.contains("OFFSET"));
     }
 
     #[test]

@@ -12,7 +12,8 @@ use laravel::db::{Builder, Expr, col};
 use laravel::http::Request;
 use laravel::model::{HasMany, Relation, model};
 use laravel_rust_query_builder::integrations::laravel_rust::{
-    ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, resolve_request,
+    ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_pagination,
+    resolve_request,
 };
 use laravel_rust_query_builder::{QueryBuilder, QueryBuilderError};
 
@@ -146,6 +147,31 @@ fn an_allowed_sort_without_a_mapping_is_rejected() {
             operation,
         } if column == "unknown" && operation == "sort"
     ));
+}
+
+#[test]
+fn applies_pagination_limit_and_offset() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_pagination();
+    let plan = builder.resolve_str("page[number]=3&page[size]=10").unwrap();
+
+    let query = apply_pagination(User::query(), &plan);
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("limit: Some(10)"));
+    assert!(debug.contains("offset: Some(20)"));
+}
+
+#[test]
+fn absent_pagination_leaves_the_query_unlimited() {
+    let plan = QueryBuilder::<Builder<User>>::new()
+        .resolve_str("")
+        .unwrap();
+
+    let query = apply_pagination(User::query(), &plan);
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("limit: None"));
+    assert!(debug.contains("offset: None"));
 }
 
 struct UserRelations {
