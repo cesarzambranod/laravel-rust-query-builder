@@ -56,6 +56,9 @@ Enable the database driver your application uses on `laravel-rust` (`database-po
 - Pagination is denied by default: `page[...]` is rejected until `allow_pagination()` (or a page-size configuration) is set.
 - `page[number]` defaults to `1`; `page[size]` uses `default_page_size` when omitted, and a page number without a size or default is rejected.
 - `page[size]` above `max_page_size` is rejected. Pagination keys must use bracket notation and positive integers (`page=1`, `page[foo]=1`, `page[a][b]=1`, `page[number]=0` and `page[size]=` are rejected).
+- An unknown `page[...]` key is malformed whatever its value is (`page[foo]=1` and `page[foo]=abc` are both `MalformedQuery`).
+- When both `default_page_size` and `max_page_size` are set, the effective default is the smaller of the two, so a server-side default above the cap cannot break every request; a client-supplied `page[size]` above the cap is still rejected.
+- A page number or page size whose resulting `LIMIT`/`OFFSET` does not fit in a signed 64-bit integer is rejected with `InvalidPaginationValue`, so no adapter can be handed a value the database cannot represent.
 
 ## Example 1: core (parse -> allowlist -> plan)
 
@@ -257,6 +260,44 @@ mod laravel_rust_example {
 hydrates the complete model. Use a `db::table` query and an application `FromRow` type for custom
 projections.
 
+## Example 5: pagination defaults, caps and bounds
+
+`default_page_size` is the server-side fallback and `max_page_size` is the cap for
+client-supplied sizes. The fallback is capped by the same limit, so the two can never contradict
+each other.
+
+```rust
+use laravel_rust_query_builder::{QueryBuilder, QueryBuilderError};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+// The effective default is min(default_page_size, max_page_size) = 50.
+let plan = QueryBuilder::<()>::new()
+    .default_page_size(100)
+    .max_page_size(50)
+    .resolve_str("page[number]=2")?;
+let pagination = plan.pagination.unwrap();
+assert_eq!(pagination.per_page, 50);
+assert_eq!(pagination.offset(), 50);
+
+// A client-supplied size above the cap is still rejected.
+assert!(matches!(
+    QueryBuilder::<()>::new()
+        .allow_pagination()
+        .max_page_size(50)
+        .resolve_str("page[size]=51"),
+    Err(QueryBuilderError::InvalidPaginationValue { parameter, .. }) if parameter == "page[size]"
+));
+
+// A page number whose offset no database could represent is rejected, never applied.
+assert!(matches!(
+    QueryBuilder::<()>::new()
+        .allow_pagination()
+        .resolve_str("page[number]=9223372036854775807&page[size]=2"),
+    Err(QueryBuilderError::InvalidPaginationValue { parameter, .. }) if parameter == "page[number]"
+));
+# Ok(()) }
+```
+
 ## Custom handlers
 
 Handlers validate/apply values against your query context type (`Ctx`). The core never executes SQL.
@@ -300,6 +341,7 @@ QueryBuilder::<FakeQuery>::new().apply_custom_handlers(&mut ctx, &plan)?; // app
 - **The core stays framework-agnostic.** `RawQueryParams` → `QueryBuilder` → `ResolvedQueryPlan` knows nothing about HTTP, SQL or ORMs; `Ctx` is supplied by the integration. The `laravel-rust` feature adds an optional adapter without changing the dependency-free `integrations::laravel` key/value helpers. The adapter is pinned to Laravel Rust 0.2.0; applications enable the database driver they use.
 - **Laravel Rust mappings are explicit.** `resolve_request` parses the raw request URI with the core parser. `ColumnMap<Model>` must map each filter/sort name to a trusted expression; `RelationMap<Model>` dispatches exact include paths to generated typed relations. A missing mapping is an error, and user-supplied names are never interpolated into SQL identifiers.
 - **Pagination is validated in the core and applied by adapters.** `page[number]` and `page[size]` are parsed and bounded before a plan exists; `ResolvedPagination` exposes `page`, `per_page` and `offset()`. The core builds no SQL. SeaORM's `apply_pagination` (and `apply_plan`) map it to `LIMIT`/`OFFSET`; Laravel Rust's `apply_pagination` maps it to `Builder::limit`/`offset`.
+- **Pagination values are bounded to what a database can represent.** The core rejects a page size or offset above `i64::MAX` (`MAX_PAGINATION_VALUE`) with `InvalidPaginationValue`, and the adapters clamp `LIMIT`/`OFFSET` to the same bound. A hand-built plan can therefore never make a driver panic.
 - **`apply_plan` projects root fields only.** `plan.includes` and `plan.fields[relation]` are validated and carried by the plan, but relation loading and per-relation projection are entity-specific in SeaORM. `include_column` maps the first include segment to an explicitly mapped root column; it does not load relations or guarantee a query count. `apply_plan` applies filters, sorts and the root projection (`fields=id,name`); the application/entity layer handles includes and relation fields with its eager-loading strategy.
 - **Custom handlers follow `validate()` + `apply()`.** `resolve()` runs every custom handler's `validate()` before a plan exists, so no `Ctx` is touched until the whole query is known to be valid; `apply()` only mutates. A handler that implements only `apply()` and fails mid-way may leave `Ctx` partially mutated: discard it. For typed SeaORM filters, `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` parse every value before mutating the `Select`.
 - **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` (including `DisallowedPagination`) and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` and `InvalidPaginationValue` → `422 Unprocessable Entity`, and `UnmappedColumn` → `500 Internal Server Error`. `DisallowedField` includes the root or named resource (`fields[posts]`). SeaORM and Laravel Rust report a missing `ColumnMap` entry as `UnmappedColumn`; treat it as a server configuration bug, not client input. Laravel Rust relation mappings that are absent from a `RelationMap` remain `MalformedQuery`.

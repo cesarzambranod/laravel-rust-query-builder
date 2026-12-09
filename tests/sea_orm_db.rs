@@ -9,7 +9,9 @@
 use laravel_rust_query_builder::integrations::sea_orm::{
     ColumnMap, apply_filters_and_sorts, apply_plan,
 };
-use laravel_rust_query_builder::{QueryBuilder, QueryBuilderError, RawQueryParams};
+use laravel_rust_query_builder::{
+    QueryBuilder, QueryBuilderError, RawQueryParams, ResolvedPagination, ResolvedQueryPlan,
+};
 use sea_orm::{Database, Schema, Select, entity::prelude::*};
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -105,6 +107,24 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
     let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![2]);
 
+    // Regression: a plan built outside the builder must never panic when it reaches the database.
+    let out_of_range = ResolvedQueryPlan {
+        filters: Vec::new(),
+        sorts: Vec::new(),
+        includes: Vec::new(),
+        fields: std::collections::BTreeMap::new(),
+        pagination: Some(ResolvedPagination {
+            page: usize::MAX,
+            per_page: usize::MAX,
+        }),
+    };
+    let rows = apply_plan(Entity::find(), &out_of_range, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+
     let plan = QueryBuilder::<Select<Entity>>::new()
         .allow_filter("status")
         .resolve_str("filter[status]=active")
@@ -116,6 +136,19 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
             column,
             operation,
         } if column == "status" && operation == "filter"
+    ));
+}
+
+#[test]
+fn pagination_beyond_the_representable_range_is_rejected() {
+    let err = QueryBuilder::<Select<Entity>>::new()
+        .allow_pagination()
+        .resolve_str("page[number]=9223372036854775807&page[size]=2")
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        QueryBuilderError::InvalidPaginationValue { parameter, .. } if parameter == "page[number]"
     ));
 }
 

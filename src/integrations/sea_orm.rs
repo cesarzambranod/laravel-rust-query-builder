@@ -7,7 +7,8 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Se
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, IncludePath, ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedSort, FilterMode, IncludePath, MAX_PAGINATION_VALUE, ResolvedQueryPlan,
+    SortDirection,
 };
 
 /// Resolves an allowlisted filter/sort/field name to a SeaORM column.
@@ -68,8 +69,22 @@ where
         return select;
     };
     select
-        .limit(u64::try_from(pagination.per_page).unwrap_or(u64::MAX))
-        .offset(u64::try_from(pagination.offset()).unwrap_or(u64::MAX))
+        .limit(clamp_sql_integer(
+            u64::try_from(pagination.per_page).unwrap_or(u64::MAX),
+        ))
+        .offset(clamp_sql_integer(
+            u64::try_from(pagination.offset()).unwrap_or(u64::MAX),
+        ))
+}
+
+/// Clamps a limit/offset to the range every SQL engine accepts.
+///
+/// Plans built through the builder are already bounded by
+/// [`MAX_PAGINATION_VALUE`], but `ResolvedQueryPlan` exposes public fields: an application can
+/// build a pagination by hand, and an out-of-range value would otherwise panic inside the
+/// database driver when it is encoded as a parameter.
+fn clamp_sql_integer(value: u64) -> u64 {
+    value.min(u64::try_from(MAX_PAGINATION_VALUE).unwrap_or(i64::MAX as u64))
 }
 
 fn apply_filter<M>(
@@ -247,6 +262,7 @@ mod tests {
 
     use super::*;
     use crate::builder::{FilterHandler, QueryBuilder};
+    use crate::plan::ResolvedPagination;
     use crate::query_params::RawQueryParams;
     use sea_orm::{DatabaseBackend, QueryTrait, entity::prelude::*};
 
@@ -421,6 +437,24 @@ mod tests {
         let s = sql(apply_plan(Entity::find(), &plan, &Map).unwrap());
         assert!(s.contains("LIMIT 10"));
         assert!(s.contains("OFFSET 20"));
+    }
+
+    #[test]
+    fn apply_pagination_clamps_values_beyond_the_representable_range() {
+        let plan = ResolvedQueryPlan {
+            filters: Vec::new(),
+            sorts: Vec::new(),
+            includes: Vec::new(),
+            fields: std::collections::BTreeMap::new(),
+            pagination: Some(ResolvedPagination {
+                page: usize::MAX,
+                per_page: usize::MAX,
+            }),
+        };
+
+        let s = sql(apply_pagination(Entity::find(), &plan));
+        assert!(s.contains(&format!("LIMIT {}", i64::MAX)));
+        assert!(s.contains(&format!("OFFSET {}", i64::MAX)));
     }
 
     #[test]

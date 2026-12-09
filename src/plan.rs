@@ -44,6 +44,14 @@ pub struct AppliedFilter<Ctx> {
     pub values: Vec<String>,
 }
 
+/// The largest page size or offset the core accepts.
+///
+/// SQL engines store `LIMIT`/`OFFSET` in signed 64-bit integers, so a plan whose page size or
+/// offset does not fit in `i64` cannot be applied by any adapter. The core rejects such values
+/// with [`QueryBuilderError::InvalidPaginationValue`](crate::error::QueryBuilderError) instead of
+/// letting an adapter fail at query time.
+pub const MAX_PAGINATION_VALUE: usize = i64::MAX as usize;
+
 /// A validated pagination request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedPagination {

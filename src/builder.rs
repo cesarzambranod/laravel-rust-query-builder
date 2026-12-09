@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, IncludePath, ResolvedPagination, ResolvedQueryPlan,
-    SortDirection,
+    AppliedFilter, AppliedSort, FilterMode, IncludePath, MAX_PAGINATION_VALUE, ResolvedPagination,
+    ResolvedQueryPlan, SortDirection,
 };
 use crate::query_params::RawQueryParams;
 
@@ -330,39 +330,81 @@ impl<Ctx> QueryBuilder<Ctx> {
         &self,
         params: &RawQueryParams,
     ) -> Result<Option<ResolvedPagination>, QueryBuilderError> {
+        let default_page_size = self.effective_default_page_size();
         let Some(request) = params.page else {
-            return Ok(if self.pagination_enabled {
-                self.default_page_size
-                    .map(|per_page| ResolvedPagination { page: 1, per_page })
-            } else {
-                None
-            });
+            return match default_page_size {
+                None => Ok(None),
+                Some(per_page) => Ok(Some(self.validate_pagination(1, per_page)?)),
+            };
         };
         if !self.pagination_enabled {
             return Err(QueryBuilderError::DisallowedPagination);
         }
 
         let page = request.number.unwrap_or(1);
-        let per_page = match request.size.or(self.default_page_size) {
-            Some(size) => size,
-            None => {
-                return Err(QueryBuilderError::InvalidPaginationValue {
-                    parameter: "page[size]".into(),
-                    value: String::new(),
-                    reason: "requires page[size] or a default page size".into(),
-                });
+        let per_page = match request.size {
+            Some(size) => {
+                if let Some(max) = self.max_page_size
+                    && size > max
+                {
+                    return Err(QueryBuilderError::InvalidPaginationValue {
+                        parameter: "page[size]".into(),
+                        value: size.to_string(),
+                        reason: format!("exceeds the maximum page size of {max}"),
+                    });
+                }
+                size
             }
+            None => match default_page_size {
+                Some(size) => size,
+                None => {
+                    return Err(QueryBuilderError::InvalidPaginationValue {
+                        parameter: "page[size]".into(),
+                        value: String::new(),
+                        reason: "requires page[size] or a default page size".into(),
+                    });
+                }
+            },
         };
-        if let Some(max) = self.max_page_size
-            && per_page > max
-        {
+        Ok(Some(self.validate_pagination(page, per_page)?))
+    }
+
+    /// The default page size, capped by `max_page_size` when both are configured.
+    ///
+    /// `max_page_size` bounds client-supplied sizes; a server-side default above it must not
+    /// turn every paginated request into an error, so the effective default is the smaller of the
+    /// two.
+    fn effective_default_page_size(&self) -> Option<usize> {
+        self.default_page_size.map(|size| match self.max_page_size {
+            Some(max) => size.min(max),
+            None => size,
+        })
+    }
+
+    /// Rejects a pagination that no SQL engine could apply as a `LIMIT`/`OFFSET`.
+    fn validate_pagination(
+        &self,
+        page: usize,
+        per_page: usize,
+    ) -> Result<ResolvedPagination, QueryBuilderError> {
+        if per_page > MAX_PAGINATION_VALUE {
             return Err(QueryBuilderError::InvalidPaginationValue {
                 parameter: "page[size]".into(),
                 value: per_page.to_string(),
-                reason: format!("exceeds the maximum page size of {max}"),
+                reason: format!("exceeds the supported range of {MAX_PAGINATION_VALUE}"),
             });
         }
-        Ok(Some(ResolvedPagination { page, per_page }))
+        let offset = page.saturating_sub(1).saturating_mul(per_page);
+        if offset > MAX_PAGINATION_VALUE {
+            return Err(QueryBuilderError::InvalidPaginationValue {
+                parameter: "page[number]".into(),
+                value: page.to_string(),
+                reason: format!(
+                    "the resulting offset exceeds the supported range of {MAX_PAGINATION_VALUE}"
+                ),
+            });
+        }
+        Ok(ResolvedPagination { page, per_page })
     }
 
     fn resolve_fields(
@@ -433,7 +475,7 @@ mod tests {
 
     use super::*;
     use crate::error::QueryBuilderError;
-    use crate::plan::{FilterMode, SortDirection};
+    use crate::plan::{FilterMode, ResolvedPagination, SortDirection};
     use crate::query_params::RawQueryParams;
 
     #[derive(Default)]
@@ -913,11 +955,61 @@ mod tests {
     #[test]
     fn offset_saturates_instead_of_overflowing() {
         let max = usize::MAX;
-        let plan = QueryBuilder::<FakeQuery>::new()
+        let pagination = ResolvedPagination {
+            page: max,
+            per_page: max,
+        };
+        assert_eq!(pagination.offset(), usize::MAX);
+    }
+
+    #[test]
+    fn rejects_page_numbers_beyond_the_representable_range() {
+        let err = QueryBuilder::<FakeQuery>::new()
             .allow_pagination()
-            .resolve_str(&format!("page[number]={max}&page[size]={max}"))
+            .resolve(&params("page[number]=9223372036854775807&page[size]=2"))
+            .err()
             .unwrap();
-        assert_eq!(plan.pagination.unwrap().offset(), usize::MAX);
+        assert!(matches!(
+            err,
+            QueryBuilderError::InvalidPaginationValue { parameter, .. }
+                if parameter == "page[number]"
+        ));
+    }
+
+    #[test]
+    fn rejects_page_sizes_beyond_the_representable_range() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_pagination()
+            .resolve(&params("page[size]=9223372036854775808"))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            QueryBuilderError::InvalidPaginationValue { parameter, .. }
+                if parameter == "page[size]"
+        ));
+    }
+
+    #[test]
+    fn default_page_size_above_the_maximum_is_capped() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .default_page_size(100)
+            .max_page_size(50)
+            .resolve(&params("page[number]=2"))
+            .unwrap();
+        let pagination = plan.pagination.unwrap();
+        assert_eq!(pagination.per_page, 50);
+        assert_eq!(pagination.offset(), 50);
+    }
+
+    #[test]
+    fn default_page_size_above_the_maximum_is_capped_without_page_parameters() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .default_page_size(100)
+            .max_page_size(50)
+            .resolve(&params(""))
+            .unwrap();
+        assert_eq!(plan.pagination.unwrap().per_page, 50);
     }
 
     #[test]

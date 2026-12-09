@@ -9,7 +9,8 @@ use laravel::http::Request;
 use crate::QueryBuilder;
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, IncludePath, ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedSort, FilterMode, IncludePath, MAX_PAGINATION_VALUE, ResolvedQueryPlan,
+    SortDirection,
 };
 
 /// Resolves the raw query string from a Laravel Rust request with the core parser and allowlists.
@@ -119,8 +120,22 @@ pub fn apply_pagination<M>(query: Builder<M>, plan: &ResolvedQueryPlan<Builder<M
         return query;
     };
     query
-        .offset(u64::try_from(pagination.offset()).unwrap_or(u64::MAX))
-        .limit(u64::try_from(pagination.per_page).unwrap_or(u64::MAX))
+        .offset(clamp_sql_integer(
+            u64::try_from(pagination.offset()).unwrap_or(u64::MAX),
+        ))
+        .limit(clamp_sql_integer(
+            u64::try_from(pagination.per_page).unwrap_or(u64::MAX),
+        ))
+}
+
+/// Clamps a limit/offset to the range every SQL engine accepts.
+///
+/// Plans built through the builder are already bounded by
+/// [`MAX_PAGINATION_VALUE`], but `ResolvedQueryPlan` exposes public fields: an application can
+/// build a pagination by hand, and an out-of-range value would otherwise panic inside the
+/// database driver when it is encoded as a parameter.
+fn clamp_sql_integer(value: u64) -> u64 {
+    value.min(u64::try_from(MAX_PAGINATION_VALUE).unwrap_or(i64::MAX as u64))
 }
 
 /// Applies every validated include through an explicit relation map.

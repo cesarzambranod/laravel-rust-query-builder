@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.1 - 2026-12-09
+
+### Fixed
+
+- Pagination values that no SQL engine can represent are rejected by the core: a page number whose
+  resulting offset, or a page size, above `i64::MAX` now fails with `InvalidPaginationValue`
+  instead of panicking inside the database driver (`TryFromIntError(PosOverflow)`).
+- The SeaORM and Laravel Rust adapters clamp `LIMIT`/`OFFSET` to `i64::MAX`, so a plan built by
+  hand (outside the builder) can no longer panic the driver.
+- `default_page_size` is capped by `max_page_size`: a server-side default above the cap no longer
+  makes every paginated request fail. A client-supplied `page[size]` above the cap is still
+  rejected.
+- Unknown `page[...]` keys are reported as `MalformedQuery` whatever their value is, instead of
+  `InvalidPaginationValue`.
+
 ## 0.5.0 - 2026-12-09
 
 ### Added
