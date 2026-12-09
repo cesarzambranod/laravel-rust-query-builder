@@ -123,7 +123,29 @@ fn an_allowed_column_without_a_mapping_is_rejected() {
 
     let error = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap_err();
 
-    assert!(matches!(error, QueryBuilderError::MalformedQuery(_)));
+    assert!(matches!(
+        error,
+        QueryBuilderError::UnmappedColumn {
+            column,
+            operation,
+        } if column == "unknown" && operation == "filter"
+    ));
+}
+
+#[test]
+fn an_allowed_sort_without_a_mapping_is_rejected() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_sort("unknown");
+    let plan = builder.resolve_str("sort=unknown").unwrap();
+
+    let error = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap_err();
+
+    assert!(matches!(
+        error,
+        QueryBuilderError::UnmappedColumn {
+            column,
+            operation,
+        } if column == "unknown" && operation == "sort"
+    ));
 }
 
 struct UserRelations {

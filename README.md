@@ -286,7 +286,23 @@ QueryBuilder::<FakeQuery>::new().apply_custom_handlers(&mut ctx, &plan)?; // app
 - **Laravel Rust mappings are explicit.** `resolve_request` parses the raw request URI with the core parser. `ColumnMap<Model>` must map each filter/sort name to a trusted expression; `RelationMap<Model>` dispatches exact include paths to generated typed relations. A missing mapping is an error, and user-supplied names are never interpolated into SQL identifiers.
 - **`apply_plan` projects root fields only.** `plan.includes` and `plan.fields[relation]` are validated and carried by the plan, but relation loading and per-relation projection are entity-specific in SeaORM. `include_column` maps the first include segment to an explicitly mapped root column; it does not load relations or guarantee a query count. `apply_plan` applies filters, sorts and the root projection (`fields=id,name`); the application/entity layer handles includes and relation fields with its eager-loading strategy.
 - **Custom handlers follow `validate()` + `apply()`.** `resolve()` runs every custom handler's `validate()` before a plan exists, so no `Ctx` is touched until the whole query is known to be valid; `apply()` only mutates. A handler that implements only `apply()` and fails mid-way may leave `Ctx` partially mutated: discard it. For typed SeaORM filters, `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` parse every value before mutating the `Select`.
-- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` → `422 Unprocessable Entity`, and `UnmappedColumn` → `500 Internal Server Error`. `DisallowedField` includes the root or named resource (`fields[posts]`). SeaORM reports a missing `ColumnMap` entry as `UnmappedColumn`; treat it as a server configuration bug, not client input.
+- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` → `422 Unprocessable Entity`, and `UnmappedColumn` → `500 Internal Server Error`. `DisallowedField` includes the root or named resource (`fields[posts]`). SeaORM and Laravel Rust report a missing `ColumnMap` entry as `UnmappedColumn`; treat it as a server configuration bug, not client input. Laravel Rust relation mappings that are absent from a `RelationMap` remain `MalformedQuery`.
+
+### Error handling
+
+```rust,ignore
+use laravel_rust_query_builder::QueryBuilderError;
+
+match error {
+    QueryBuilderError::DisallowedField { field, resource } => {
+        // 400: `resource` is None for `fields=...` and Some(name) for `fields[name]=...`.
+    }
+    QueryBuilderError::UnmappedColumn { column, operation } => {
+        // 500: the server's ColumnMap is missing `column` for `operation`.
+    }
+    _ => {}
+}
+```
 
 ## Development
 

@@ -8,6 +8,8 @@
   `fields[posts]`) so applications can return precise 400 responses.
 - SeaORM reports allowlisted columns without a `ColumnMap` entry as `UnmappedColumn` instead of
   `MalformedQuery`, with the failing operation (filter, sort, root field selection or include).
+- Laravel Rust column mappings use the same `UnmappedColumn` error; missing `RelationMap`
+  entries remain `MalformedQuery`.
 - Duplicate includes and fields are de-duplicated keeping the first occurrence in request order.
 
 ### Breaking
