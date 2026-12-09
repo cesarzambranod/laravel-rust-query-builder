@@ -61,7 +61,7 @@ where
 {
     match &filter.mode {
         FilterMode::Exact => {
-            let column = mapped_column(map, &filter.field)?;
+            let column = mapped_column(map, &filter.field, "filter")?;
             let condition = any(filter
                 .values
                 .iter()
@@ -69,7 +69,7 @@ where
             Ok(query.filter(condition))
         }
         FilterMode::Partial => {
-            let column = mapped_column(map, &filter.field)?;
+            let column = mapped_column(map, &filter.field, "filter")?;
             let condition = any(filter
                 .values
                 .iter()
@@ -96,7 +96,7 @@ where
         return Ok(query);
     }
 
-    let column = mapped_column(map, &sort.field)?;
+    let column = mapped_column(map, &sort.field, "sort")?;
     let order = match sort.direction {
         SortDirection::Asc => column.asc(),
         SortDirection::Desc => column.desc(),
@@ -133,11 +133,13 @@ where
     Ok(query)
 }
 
-fn mapped_column<M, Map>(map: &Map, name: &str) -> Result<Expr, QueryBuilderError>
+fn mapped_column<M, Map>(map: &Map, name: &str, operation: &str) -> Result<Expr, QueryBuilderError>
 where
     Map: ColumnMap<M>,
 {
-    map.column(name).ok_or_else(|| {
-        QueryBuilderError::MalformedQuery(format!("no Laravel Rust column mapping for `{name}`"))
-    })
+    map.column(name)
+        .ok_or_else(|| QueryBuilderError::UnmappedColumn {
+            column: name.to_owned(),
+            operation: operation.to_owned(),
+        })
 }

@@ -53,7 +53,7 @@ where
     if let Some(fields) = plan.fields.get(&None) {
         select = select.select_only();
         for field in fields {
-            select = select.column(mapped_column::<M>(map, field)?);
+            select = select.column(mapped_column::<M>(map, field, "root field selection")?);
         }
     }
     Ok(select)
@@ -69,7 +69,7 @@ where
 {
     match &filter.mode {
         FilterMode::Exact => {
-            let col = mapped_column::<M>(map, &filter.field)?;
+            let col = mapped_column::<M>(map, &filter.field, "filter")?;
             let values: Vec<Value> = filter.values.iter().cloned().map(Value::from).collect();
             let expr = match values.as_slice() {
                 [one] => col.eq(one.clone()),
@@ -78,7 +78,7 @@ where
             Ok(select.filter(expr))
         }
         FilterMode::Partial => {
-            let col = mapped_column::<M>(map, &filter.field)?;
+            let col = mapped_column::<M>(map, &filter.field, "filter")?;
             let mut cond = sea_orm::Condition::any();
             for value in &filter.values {
                 cond = cond.add(col.contains(value));
@@ -105,7 +105,7 @@ where
         handler.apply(&mut select, &sort.field, sort.direction);
         return Ok(select);
     }
-    let col = mapped_column::<M>(map, &sort.field)?;
+    let col = mapped_column::<M>(map, &sort.field, "sort")?;
     let order = match sort.direction {
         SortDirection::Asc => sea_orm::Order::Asc,
         SortDirection::Desc => sea_orm::Order::Desc,
@@ -116,14 +116,17 @@ where
 fn mapped_column<M>(
     map: &M,
     name: &str,
+    operation: &str,
 ) -> Result<<M::Entity as EntityTrait>::Column, QueryBuilderError>
 where
     M: ColumnMap,
 {
-    // Names were allowlisted by the builder; a missing mapping is a config gap.
-    map.column(name).ok_or_else(|| {
-        QueryBuilderError::MalformedQuery(format!("no SeaORM column mapping for `{name}`"))
-    })
+    // Names were allowlisted by the builder; a missing mapping is a config gap, not a 400.
+    map.column(name)
+        .ok_or_else(|| QueryBuilderError::UnmappedColumn {
+            column: name.to_owned(),
+            operation: operation.to_owned(),
+        })
 }
 
 /// Converts a plan sort direction to a SeaORM order.
@@ -213,11 +216,11 @@ where
         .segments()
         .first()
         .ok_or_else(|| QueryBuilderError::MalformedQuery("empty include path".to_string()))?;
-    map.column(first).ok_or_else(|| {
-        QueryBuilderError::MalformedQuery(format!(
-            "no SeaORM column mapping for include segment `{first}`"
-        ))
-    })
+    map.column(first)
+        .ok_or_else(|| QueryBuilderError::UnmappedColumn {
+            column: first.clone(),
+            operation: "include".to_owned(),
+        })
 }
 
 #[cfg(test)]
@@ -260,6 +263,14 @@ mod tests {
                 "author" => Some(Column::AuthorId),
                 _ => None,
             }
+        }
+    }
+
+    struct EmptyMap;
+    impl ColumnMap for EmptyMap {
+        type Entity = Entity;
+        fn column(&self, _name: &str) -> Option<Column> {
+            None
         }
     }
 
@@ -331,17 +342,49 @@ mod tests {
             .allow_filter("status")
             .resolve(&raw)
             .unwrap();
-        struct EmptyMap;
-        impl ColumnMap for EmptyMap {
-            type Entity = Entity;
-            fn column(&self, _name: &str) -> Option<Column> {
-                None
-            }
-        }
         let err = apply_filters_and_sorts(Entity::find(), &plan, &EmptyMap)
             .err()
             .unwrap();
-        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+        assert!(matches!(
+            err,
+            QueryBuilderError::UnmappedColumn {
+                column,
+                operation,
+            } if column == "status" && operation == "filter"
+        ));
+    }
+
+    #[test]
+    fn missing_sort_and_root_field_mappings_report_their_operation() {
+        let sort_plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_sort("status")
+            .resolve_str("sort=status")
+            .unwrap();
+        let sort_err = apply_filters_and_sorts(Entity::find(), &sort_plan, &EmptyMap)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            sort_err,
+            QueryBuilderError::UnmappedColumn {
+                column,
+                operation,
+            } if column == "status" && operation == "sort"
+        ));
+
+        let fields_plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_root_fields(["status"])
+            .resolve_str("fields=status")
+            .unwrap();
+        let fields_err = apply_plan(Entity::find(), &fields_plan, &EmptyMap)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            fields_err,
+            QueryBuilderError::UnmappedColumn {
+                column,
+                operation,
+            } if column == "status" && operation == "root field selection"
+        ));
     }
 
     #[test]
@@ -376,7 +419,10 @@ mod tests {
         ));
         assert!(matches!(
             include_column(&unmapped, &Map),
-            Err(QueryBuilderError::MalformedQuery(_))
+            Err(QueryBuilderError::UnmappedColumn {
+                column,
+                operation,
+            }) if column == "unknown" && operation == "include"
         ));
     }
 

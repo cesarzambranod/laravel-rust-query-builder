@@ -278,6 +278,7 @@ impl<Ctx> QueryBuilder<Ctx> {
         params: &RawQueryParams,
     ) -> Result<Vec<IncludePath>, QueryBuilderError> {
         let mut out = Vec::with_capacity(params.includes.len());
+        let mut seen = BTreeSet::new();
         for raw in &params.includes {
             let segments = split_include_path(raw).map_err(|_| {
                 QueryBuilderError::MalformedQuery(format!(
@@ -287,7 +288,9 @@ impl<Ctx> QueryBuilder<Ctx> {
             if !self.allowed_includes.contains(&segments) {
                 return Err(QueryBuilderError::DisallowedInclude(raw.clone()));
             }
-            out.push(IncludePath::new(segments));
+            if seen.insert(segments.clone()) {
+                out.push(IncludePath::new(segments));
+            }
         }
         Ok(out)
     }
@@ -300,12 +303,18 @@ impl<Ctx> QueryBuilder<Ctx> {
         for (resource, names) in &params.fields {
             let allowed = self.allowed_fields.get(resource);
             let mut selected = Vec::with_capacity(names.len());
+            let mut seen = BTreeSet::new();
             for name in names {
                 let is_allowed = allowed.is_some_and(|set| set.contains(name));
                 if !is_allowed {
-                    return Err(QueryBuilderError::DisallowedField(name.clone()));
+                    return Err(QueryBuilderError::DisallowedField {
+                        field: name.clone(),
+                        resource: resource.clone(),
+                    });
                 }
-                selected.push(name.clone());
+                if seen.insert(name.clone()) {
+                    selected.push(name.clone());
+                }
             }
             out.insert(resource.clone(), selected);
         }
@@ -439,7 +448,13 @@ mod tests {
             .resolve(&params("fields[posts]=id,body"))
             .err()
             .unwrap();
-        assert_eq!(err, QueryBuilderError::DisallowedField("body".into()));
+        assert_eq!(
+            err,
+            QueryBuilderError::DisallowedField {
+                field: "body".into(),
+                resource: Some("posts".into()),
+            }
+        );
     }
 
     // RF-02.5 plan contains only allowed identifiers (verified by successful resolve)
@@ -655,7 +670,13 @@ mod tests {
             .resolve(&params("fields=id,email"))
             .err()
             .unwrap();
-        assert_eq!(err, QueryBuilderError::DisallowedField("email".into()));
+        assert_eq!(
+            err,
+            QueryBuilderError::DisallowedField {
+                field: "email".into(),
+                resource: None,
+            }
+        );
     }
 
     #[test]
