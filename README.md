@@ -53,8 +53,6 @@ Enable the database driver your application uses on `laravel-rust` (`database-po
 - Sort names with multiple `-` prefixes (for example `--name`) are rejected.
 - Filter ordering is deterministic by filter key (`BTreeMap`), not request insertion order.
 
-See `specs/design.md` for the full compatibility table.
-
 ## Example 1: core (parse -> allowlist -> plan)
 
 `RawQueryParams::parse` accepts a raw query string (with or without a leading `?`).
