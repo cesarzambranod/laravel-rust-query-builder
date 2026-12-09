@@ -10,7 +10,17 @@ use crate::error::QueryBuilderError;
 /// The supported top-level parameter names.
 const FILTER_PREFIX: &str = "filter[";
 const FIELDS_PREFIX: &str = "fields[";
+const PAGE_PREFIX: &str = "page[";
 const KNOWN_PREFIXES: &[&str] = &["filter[", "sort[", "include[", "fields["];
+
+/// The requested page, before the builder applies defaults and limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PageRequest {
+    /// `page[number]`, already validated as a positive integer.
+    pub number: Option<usize>,
+    /// `page[size]`, already validated as a positive integer; `max_page_size` is the builder's job.
+    pub size: Option<usize>,
+}
 
 /// The raw, unvalidated contents of a query string.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -24,6 +34,8 @@ pub struct RawQueryParams {
     pub includes: Vec<String>,
     /// `fields[resource]` (or `None` for the root resource) entries, in order received.
     pub fields: BTreeMap<Option<String>, Vec<String>>,
+    /// `page[number]` and `page[size]`; `None` when neither was sent.
+    pub page: Option<PageRequest>,
 }
 
 impl RawQueryParams {
@@ -91,6 +103,30 @@ impl RawQueryParams {
             self.fields.entry(Some(name)).or_default().extend(values);
             return Ok(());
         }
+        if key == "page" {
+            return Err(QueryBuilderError::MalformedQuery(
+                "page must use bracket notation, e.g. page[number]=2".into(),
+            ));
+        }
+        if let Some(name) = parse_bracket_key(key, PAGE_PREFIX, "page")? {
+            let parsed = parse_page_value(&name, value)?;
+            let page = self.page.get_or_insert_with(PageRequest::default);
+            let slot = match name.as_str() {
+                "number" => &mut page.number,
+                "size" => &mut page.size,
+                _ => {
+                    return Err(QueryBuilderError::MalformedQuery(format!(
+                        "`page[{name}]` is not a valid pagination parameter"
+                    )));
+                }
+            };
+            if slot.replace(parsed).is_some() {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "`page[{name}]` must not be repeated"
+                )));
+            }
+            return Ok(());
+        }
 
         if is_malformed_known_key(key) {
             return Err(QueryBuilderError::MalformedQuery(format!(
@@ -134,6 +170,18 @@ fn is_malformed_known_key(key: &str) -> bool {
     KNOWN_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
         || key.starts_with("sort[")
         || key.starts_with("include[")
+}
+
+fn parse_page_value(name: &str, value: &str) -> Result<usize, QueryBuilderError> {
+    let value = value.trim();
+    match value.parse::<usize>() {
+        Ok(parsed) if parsed > 0 => Ok(parsed),
+        _ => Err(QueryBuilderError::InvalidPaginationValue {
+            parameter: format!("page[{name}]"),
+            value: value.to_owned(),
+            reason: "must be a positive integer".into(),
+        }),
+    }
 }
 
 fn parse_list(value: &str, name: &str) -> Result<Vec<String>, QueryBuilderError> {
@@ -292,7 +340,7 @@ mod tests {
 
     #[test]
     fn ignores_unknown_top_level_parameters() {
-        let params = parse("page=2&limit=10&filter[status]=active&unknown=1");
+        let params = parse("limit=10&offset=5&filter[status]=active&unknown=1");
         assert_eq!(
             params.filters.get("status").unwrap(),
             &["active".to_string()]
@@ -387,7 +435,7 @@ mod tests {
             ("sort", "-created_at"),
             ("include", "posts.comments"),
             ("fields[posts]", "id,title"),
-            ("page", "2"),
+            ("page[number]", "2"),
         ])
         .unwrap();
         assert_eq!(
@@ -400,6 +448,95 @@ mod tests {
             params.fields.get(&Some("posts".to_string())).unwrap(),
             &["id".to_string(), "title".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_page_number_and_size() {
+        let params = parse("page[number]=2&page[size]=15");
+        assert_eq!(
+            params.page,
+            Some(PageRequest {
+                number: Some(2),
+                size: Some(15),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_page_number_and_size_independently() {
+        assert_eq!(
+            parse("page[number]=3").page,
+            Some(PageRequest {
+                number: Some(3),
+                size: None,
+            })
+        );
+        assert_eq!(
+            parse("page[size]=25").page,
+            Some(PageRequest {
+                number: None,
+                size: Some(25),
+            })
+        );
+        assert_eq!(parse("").page, None);
+    }
+
+    #[test]
+    fn rejects_pagination_without_brackets() {
+        assert!(matches!(
+            parse_err("page=1"),
+            QueryBuilderError::MalformedQuery(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_pagination_keys() {
+        assert!(matches!(
+            parse_err("page[foo]=1"),
+            QueryBuilderError::MalformedQuery(_)
+        ));
+        assert!(matches!(
+            parse_err("page[]=1"),
+            QueryBuilderError::MalformedQuery(_)
+        ));
+        assert!(matches!(
+            parse_err("page[a][b]=1"),
+            QueryBuilderError::MalformedQuery(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_repeated_pagination_keys() {
+        assert!(matches!(
+            parse_err("page[number]=1&page[number]=2"),
+            QueryBuilderError::MalformedQuery(_)
+        ));
+        assert!(matches!(
+            parse_err("page[size]=1&page[size]=2"),
+            QueryBuilderError::MalformedQuery(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_non_positive_or_non_numeric_page_values() {
+        for input in [
+            "page[number]=0",
+            "page[number]=-1",
+            "page[number]=abc",
+            "page[number]=",
+            "page[size]=0",
+            "page[size]=-1",
+            "page[size]=abc",
+            "page[size]=",
+        ] {
+            assert!(
+                matches!(
+                    parse_err(input),
+                    QueryBuilderError::InvalidPaginationValue { .. }
+                ),
+                "expected InvalidPaginationValue for {input}"
+            );
+        }
     }
 
     #[test]

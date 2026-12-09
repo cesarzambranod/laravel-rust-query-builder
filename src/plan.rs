@@ -44,6 +44,22 @@ pub struct AppliedFilter<Ctx> {
     pub values: Vec<String>,
 }
 
+/// A validated pagination request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedPagination {
+    /// The 1-based page number.
+    pub page: usize,
+    /// The maximum number of rows on each page.
+    pub per_page: usize,
+}
+
+impl ResolvedPagination {
+    /// The number of rows to skip before this page.
+    pub fn offset(&self) -> usize {
+        self.page.saturating_sub(1).saturating_mul(self.per_page)
+    }
+}
+
 /// A validated include path, split into relation names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncludePath(Vec<String>);
@@ -70,6 +86,8 @@ pub struct ResolvedQueryPlan<Ctx> {
     pub includes: Vec<IncludePath>,
     /// Fields to select per resource; `None` is the root resource.
     pub fields: BTreeMap<Option<String>, Vec<String>>,
+    /// Pagination to apply; `None` when the request does not paginate.
+    pub pagination: Option<ResolvedPagination>,
 }
 
 impl<Ctx> ResolvedQueryPlan<Ctx> {
@@ -225,6 +243,7 @@ mod tests {
                 (None, vec!["id".into(), "name".into()]),
                 (Some("posts".into()), vec!["title".into()]),
             ]),
+            pagination: None,
         };
         assert_eq!(plan.filters.len(), 1);
         assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
@@ -232,6 +251,21 @@ mod tests {
         assert_eq!(plan.includes[0].segments(), ["roles"]);
         assert_eq!(plan.fields[&None], ["id", "name"]);
         assert_eq!(plan.fields[&Some("posts".to_string())], ["title"]);
+    }
+
+    #[test]
+    fn resolved_pagination_reports_page_size_and_offset() {
+        let first = ResolvedPagination {
+            page: 1,
+            per_page: 20,
+        };
+        assert_eq!(first.offset(), 0);
+
+        let third = ResolvedPagination {
+            page: 3,
+            per_page: 20,
+        };
+        assert_eq!(third.offset(), 40);
     }
 
     #[test]

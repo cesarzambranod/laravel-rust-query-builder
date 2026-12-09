@@ -8,14 +8,14 @@ It parses HTTP query strings, validates them against explicit allowlists (deny-b
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = "0.4"
+laravel-rust-query-builder = "0.5"
 ```
 
 Optional SeaORM adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.4", features = ["sea-orm"] }
+laravel-rust-query-builder = { version = "0.5", features = ["sea-orm"] }
 sea-orm = "1"
 ```
 
@@ -23,7 +23,7 @@ Optional Laravel Rust adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.4", features = ["laravel-rust"] }
+laravel-rust-query-builder = { version = "0.5", features = ["laravel-rust"] }
 laravel-rust = { version = "=0.2.0", features = ["database-postgres"] }
 ```
 
@@ -32,13 +32,13 @@ Enable the database driver your application uses on `laravel-rust` (`database-po
 
 ## Features
 
-- `sea-orm` (optional): helpers to apply validated filters/sorts/root field selection to a `sea_orm::Select` (`ColumnMap`, `apply_filters_and_sorts`, `apply_plan`, typed filter helpers).
-- `laravel-rust` (optional): helpers to resolve Laravel Rust requests and apply filters/sorts and typed includes to `Builder<Model>` (`resolve_request`, `ColumnMap`, `RelationMap`).
+- `sea-orm` (optional): helpers to apply validated filters/sorts/root field selection/pagination to a `sea_orm::Select` (`ColumnMap`, `apply_filters_and_sorts`, `apply_pagination`, `apply_plan`, typed filter helpers).
+- `laravel-rust` (optional): helpers to resolve Laravel Rust requests and apply filters/sorts, pagination and typed includes to `Builder<Model>` (`resolve_request`, `ColumnMap`, `RelationMap`).
 
 ## What it does
 
-- Parses query strings like `filter[status]=active&sort=-created_at&include=posts.comments&fields[posts]=id,title`
-- Validates every filter/sort/include/field against explicit allowlists (deny-by-default)
+- Parses query strings like `filter[status]=active&sort=-created_at&include=posts.comments&fields[posts]=id,title&page[number]=2&page[size]=15`
+- Validates every filter/sort/include/field and the pagination bounds against explicit configuration (deny-by-default)
 - Produces a typed `ResolvedQueryPlan<Ctx>` for your ORM/framework integration
 - Keeps the core free of SQL/HTTP/ORM dependencies
 
@@ -53,6 +53,9 @@ Enable the database driver your application uses on `laravel-rust` (`database-po
 - Sort names with multiple `-` prefixes (for example `--name`) are rejected.
 - Repeated includes and fields are de-duplicated keeping the first occurrence, in request order.
 - Filter ordering is deterministic by filter key (`BTreeMap`), not request insertion order.
+- Pagination is denied by default: `page[...]` is rejected until `allow_pagination()` (or a page-size configuration) is set.
+- `page[number]` defaults to `1`; `page[size]` uses `default_page_size` when omitted, and a page number without a size or default is rejected.
+- `page[size]` above `max_page_size` is rejected. Pagination keys must use bracket notation and positive integers (`page=1`, `page[foo]=1`, `page[a][b]=1`, `page[number]=0` and `page[size]=` are rejected).
 
 ## Example 1: core (parse -> allowlist -> plan)
 
@@ -63,7 +66,7 @@ use laravel_rust_query_builder::{QueryBuilder, RawQueryParams};
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let raw = RawQueryParams::parse(
-    "filter[status]=active&sort=-created_at&include=posts.comments&fields[posts]=id,title",
+    "filter[status]=active&sort=-created_at&include=posts.comments&fields[posts]=id,title&page[number]=2&page[size]=10",
 )?;
 
 let plan = QueryBuilder::<()>::new()
@@ -72,11 +75,17 @@ let plan = QueryBuilder::<()>::new()
     .allow_include("posts.comments")
     .allow_fields("posts", ["id", "title"])
     .default_sort("id")
+    .allow_pagination()
+    .default_page_size(20)
+    .max_page_size(50)
     .resolve(&raw)?;
 
 assert_eq!(plan.filters[0].field, "status");
 assert_eq!(plan.sorts[0].field, "created_at");
 assert_eq!(plan.includes[0].segments(), &["posts".to_string(), "comments".to_string()]);
+let pagination = plan.pagination.unwrap();
+assert_eq!((pagination.page, pagination.per_page), (2, 10));
+assert_eq!(pagination.offset(), 10);
 # Ok(()) }
 ```
 
@@ -140,7 +149,7 @@ Enable feature `sea-orm`. Map allowlisted names to real columns (explicit; no SQ
 
 ```rust,ignore
 use laravel_rust_query_builder::integrations::sea_orm::{
-    apply_filters_and_sorts, apply_plan, apply_typed_exact_filter_mut, ColumnMap,
+    apply_filters_and_sorts, apply_pagination, apply_plan, apply_typed_exact_filter_mut, ColumnMap,
 };
 use sea_orm::EntityTrait;
 
@@ -159,8 +168,10 @@ impl ColumnMap for PostColumns {
 
 let plan = builder.resolve(&raw)?; // builder uses Ctx = sea_orm::Select<post::Entity>
 let select = apply_filters_and_sorts(post::Entity::find(), &plan, &PostColumns)?;
+// apply_plan also applies page[number]/page[size] as LIMIT/OFFSET,
 // or apply root field selection too (fields=id,name):
 let select = apply_plan(post::Entity::find(), &plan, &PostColumns)?;
+// Use apply_pagination(select, &plan) when you only need the limits.
 ```
 
 Typed custom-filter helper (validates/parses all values before mutating the select):
@@ -187,7 +198,8 @@ mod laravel_rust_example {
     use laravel::http::Request;
     use laravel::model::{HasMany, model};
     use laravel_rust_query_builder::integrations::laravel_rust::{
-        ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, resolve_request,
+        ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_pagination,
+        resolve_request,
     };
     use laravel_rust_query_builder::{IncludePath, QueryBuilder};
 
@@ -230,9 +242,12 @@ mod laravel_rust_example {
         let builder = QueryBuilder::<Builder<Post>>::new()
             .allow_filter("status")
             .allow_sort("id")
-            .allow_include("comments");
+            .allow_include("comments")
+            .allow_pagination()
+            .default_page_size(20);
         let plan = resolve_request(&builder, request)?;
         let query = apply_filters_and_sorts(Post::query(), &plan, &PostColumns)?;
+        let query = apply_pagination(query, &plan);
         Ok(apply_includes(query, &plan, &PostRelations)?)
     }
 }
@@ -284,9 +299,10 @@ QueryBuilder::<FakeQuery>::new().apply_custom_handlers(&mut ctx, &plan)?; // app
 
 - **The core stays framework-agnostic.** `RawQueryParams` → `QueryBuilder` → `ResolvedQueryPlan` knows nothing about HTTP, SQL or ORMs; `Ctx` is supplied by the integration. The `laravel-rust` feature adds an optional adapter without changing the dependency-free `integrations::laravel` key/value helpers. The adapter is pinned to Laravel Rust 0.2.0; applications enable the database driver they use.
 - **Laravel Rust mappings are explicit.** `resolve_request` parses the raw request URI with the core parser. `ColumnMap<Model>` must map each filter/sort name to a trusted expression; `RelationMap<Model>` dispatches exact include paths to generated typed relations. A missing mapping is an error, and user-supplied names are never interpolated into SQL identifiers.
+- **Pagination is validated in the core and applied by adapters.** `page[number]` and `page[size]` are parsed and bounded before a plan exists; `ResolvedPagination` exposes `page`, `per_page` and `offset()`. The core builds no SQL. SeaORM's `apply_pagination` (and `apply_plan`) map it to `LIMIT`/`OFFSET`; Laravel Rust's `apply_pagination` maps it to `Builder::limit`/`offset`.
 - **`apply_plan` projects root fields only.** `plan.includes` and `plan.fields[relation]` are validated and carried by the plan, but relation loading and per-relation projection are entity-specific in SeaORM. `include_column` maps the first include segment to an explicitly mapped root column; it does not load relations or guarantee a query count. `apply_plan` applies filters, sorts and the root projection (`fields=id,name`); the application/entity layer handles includes and relation fields with its eager-loading strategy.
 - **Custom handlers follow `validate()` + `apply()`.** `resolve()` runs every custom handler's `validate()` before a plan exists, so no `Ctx` is touched until the whole query is known to be valid; `apply()` only mutates. A handler that implements only `apply()` and fails mid-way may leave `Ctx` partially mutated: discard it. For typed SeaORM filters, `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` parse every value before mutating the `Select`.
-- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` → `422 Unprocessable Entity`, and `UnmappedColumn` → `500 Internal Server Error`. `DisallowedField` includes the root or named resource (`fields[posts]`). SeaORM and Laravel Rust report a missing `ColumnMap` entry as `UnmappedColumn`; treat it as a server configuration bug, not client input. Laravel Rust relation mappings that are absent from a `RelationMap` remain `MalformedQuery`.
+- **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` (including `DisallowedPagination`) and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` and `InvalidPaginationValue` → `422 Unprocessable Entity`, and `UnmappedColumn` → `500 Internal Server Error`. `DisallowedField` includes the root or named resource (`fields[posts]`). SeaORM and Laravel Rust report a missing `ColumnMap` entry as `UnmappedColumn`; treat it as a server configuration bug, not client input. Laravel Rust relation mappings that are absent from a `RelationMap` remain `MalformedQuery`.
 
 ### Error handling
 
@@ -299,6 +315,12 @@ match error {
     }
     QueryBuilderError::UnmappedColumn { column, operation } => {
         // 500: the server's ColumnMap is missing `column` for `operation`.
+    }
+    QueryBuilderError::DisallowedPagination => {
+        // 400: pagination is not enabled on the QueryBuilder.
+    }
+    QueryBuilderError::InvalidPaginationValue { parameter, value, reason } => {
+        // 400/422: `parameter` is page[number] or page[size]; `value` and `reason` explain why.
     }
     _ => {}
 }

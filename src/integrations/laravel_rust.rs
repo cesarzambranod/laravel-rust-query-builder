@@ -113,6 +113,16 @@ pub trait RelationMap<M> {
     fn include(&self, query: Builder<M>, path: &IncludePath) -> Option<Builder<M>>;
 }
 
+/// Applies the plan's validated `page[number]`/`page[size]` as `LIMIT`/`OFFSET`.
+pub fn apply_pagination<M>(query: Builder<M>, plan: &ResolvedQueryPlan<Builder<M>>) -> Builder<M> {
+    let Some(pagination) = plan.pagination else {
+        return query;
+    };
+    query
+        .offset(u64::try_from(pagination.offset()).unwrap_or(u64::MAX))
+        .limit(u64::try_from(pagination.per_page).unwrap_or(u64::MAX))
+}
+
 /// Applies every validated include through an explicit relation map.
 pub fn apply_includes<M, Map>(
     mut query: Builder<M>,
