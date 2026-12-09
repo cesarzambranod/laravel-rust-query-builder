@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 - 2026-12-09
+
+### Changed
+
+- Added crate metadata (`repository`, `homepage`, `documentation`, `readme`, `keywords`,
+  `categories`) so the crates.io and docs.rs pages link back to the project.
+
 ## 0.4.0 - 2026-12-09
 
 ### Changed
