@@ -35,3 +35,6 @@ specs/
 
 # graphify knowledge graph output
 graphify-out/
+
+# engram local project memory config
+.engram/
