@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.7.0 - 2026-12-10
+
+### Added
+
+- Configurable query parameter names: `ParseOptions` renames the `filter`, `sort`, `include`,
+  `fields` and `page` parameters, and `RawQueryParams::parse_with` / `from_pairs_with` read them.
+  The bracket notation is derived from the name, so the filter named `f` is read as
+  `f[name]=value`. The parameters that do not match the configured names are ignored.
+- Configurable value delimiter: `QueryBuilder::value_delimiter` sets the delimiter that splits
+  the values of the filters and `QueryBuilder::allow_filter_with_delimiter` overrides it for
+  one filter. A delimiter of `None` disables the splitting, so a value that contains commas
+  stays whole. The default delimiter is still a comma.
+- Required filters: `QueryBuilder::allow_required_filter` marks a filter as mandatory. When the
+  request does not contain it, the resolution fails with the new `MissingRequiredFilter` error,
+  which names the filter. This is an own extension, not parity with Spatie, which has no
+  `required()` filter.
+- Filter groups: `QueryBuilder::allow_filter_group` registers a group of allowed filters that
+  the client addresses with one parameter (`filter[q]=John`). `FilterGroup::or` and
+  `FilterGroup::and` decide how the members are combined. The plan carries the groups and their
+  conjunction; the SeaORM adapter builds nested `Condition::any` / `Condition::all` and the
+  Laravel Rust adapter builds `any()` / `all()` of conditions.
+- Relation-scoped filters: a filter whose name carries a relation path, such as
+  `filter[posts.title]`, keeps the root rows that have a related row matching the values. The
+  core splits the name into a relation path and a column, the SeaORM adapter applies it as a
+  correlated `EXISTS` through the new `RelationFilterMap`, and the Laravel Rust adapter applies
+  it with `has_where` through the `RelationMap`. The request name never becomes an identifier.
+- Relation field projection in SeaORM: `relation_fields` returns the fields selected for a
+  relation and rejects the request when the relation is not included in the plan, instead of
+  ignoring the fields silently. `relation_select` builds the statement that loads the relation
+  with only the projected columns; SeaORM's `LoaderTrait` accepts it as the relation
+  statement.
+- A parity matrix with spatie/laravel-query-builder 7.3.10 in the README, with the status of
+  every topic and the issue that follows each gap.
+
+### Changed
+
+- The parser keeps the raw value of a filter and the builder splits it when it resolves the
+  plan, because the delimiter is configured per filter. The values of the resolved plan do not
+  change.
+- `AppliedFilter` carries the `relation` it is scoped to, and `ResolvedQueryPlan` carries the
+  `groups` of the request.
+- Registering the mode of a filter no longer drops its default value, its ignored values or
+  its delimiter.
+- The README documents that Laravel Rust cannot project the fields of a relation, because
+  `Builder<Model>` does not expose `select`.
 ## 0.6.1 - 2026-12-09
 
 ### Changed
