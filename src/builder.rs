@@ -76,6 +76,8 @@ struct AllowedFilter<Ctx> {
     required: bool,
     /// Whether the filter is scoped to the relation its name carries.
     relation_scoped: bool,
+    /// The internal name of the filter: the name the integration maps.
+    alias: Option<String>,
 }
 
 impl<Ctx> AllowedFilter<Ctx> {
@@ -87,6 +89,7 @@ impl<Ctx> AllowedFilter<Ctx> {
             delimiter: None,
             required: false,
             relation_scoped: false,
+            alias: None,
         }
     }
 }
@@ -409,6 +412,27 @@ impl<Ctx> QueryBuilder<Ctx> {
         self
     }
 
+    /// Allows a filter with an internal name.
+    ///
+    /// The client sends the public name and the integration maps the internal one: the public
+    /// name stays the only thing the client can send, and the plan carries the internal name.
+    ///
+    /// It is the counterpart of the internal name of spatie/laravel-query-builder. Registering a
+    /// matching mode afterwards keeps the alias.
+    pub fn allow_filter_with_alias(
+        mut self,
+        public: impl Into<String>,
+        internal: impl Into<String>,
+    ) -> Self {
+        let public = public.into();
+        let entry = self
+            .allowed_filters
+            .entry(public)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.alias = Some(internal.into());
+        self
+    }
+
     /// Allows a filter that is scoped to a relation.
     ///
     /// The filter keeps the root rows that have a related row matching the values: the name
@@ -687,6 +711,13 @@ impl<Ctx> QueryBuilder<Ctx> {
 
         let mut out = Vec::with_capacity(resolved.len());
         for (field, (relation, values, mode)) in resolved {
+            // The plan carries the internal name: the integration maps it without knowing the
+            // public one (#44).
+            let field = self
+                .allowed_filters
+                .get(&field)
+                .and_then(|allowed| allowed.alias.clone())
+                .unwrap_or(field);
             out.push(AppliedFilter {
                 field,
                 relation,
@@ -796,7 +827,8 @@ impl<Ctx> QueryBuilder<Ctx> {
                 _ => {}
             }
             members.push(FilterGroupMember {
-                field: member.clone(),
+                // The group carries the internal name of the member (#44).
+                field: allowed.alias.clone().unwrap_or_else(|| member.clone()),
                 mode: allowed.mode.clone(),
             });
         }
@@ -2505,5 +2537,63 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    // #44
+    #[test]
+    fn a_filter_with_an_alias_resolves_to_the_internal_name() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_alias("q", "search")
+            .resolve(&params("filter[q]=x"))
+            .unwrap();
+
+        assert_eq!(plan.filters[0].field, "search");
+        assert_eq!(plan.filters[0].values, ["x"]);
+    }
+
+    #[test]
+    fn an_unknown_public_name_is_still_a_disallowed_filter() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_alias("q", "search")
+            .resolve(&params("filter[unknown]=x"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedFilter("unknown".into()));
+    }
+
+    #[test]
+    fn the_alias_survives_a_later_mode_registration() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_alias("q", "search")
+            .allow_partial_filter("q")
+            .resolve(&params("filter[q]=x"))
+            .unwrap();
+
+        assert_eq!(plan.filters[0].field, "search");
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+    }
+
+    #[test]
+    fn a_group_member_with_an_alias_uses_the_internal_name() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_alias("q", "search")
+            .allow_filter_group("g", FilterGroup::or(["q"]))
+            .resolve(&params("filter[g]=x"))
+            .unwrap();
+
+        assert_eq!(plan.groups[0].members[0].field, "search");
+    }
+
+    #[test]
+    fn a_relation_filter_with_an_alias_keeps_the_relation_path() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_relation_filter("posts.title")
+            .allow_filter_with_alias("posts.title", "post_title")
+            .resolve(&params("filter[posts.title]=x"))
+            .unwrap();
+
+        let relation = plan.filters[0].relation.as_ref().unwrap();
+        assert_eq!(relation, &["posts"]);
+        assert_eq!(plan.filters[0].field, "post_title");
     }
 }

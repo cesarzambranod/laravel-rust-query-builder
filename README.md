@@ -463,6 +463,28 @@ The application owns the soft-delete column: the adapters ask the column map for
 (`trashed_column`), and a map without one rejects the filter instead of running the query without
 it.
 
+### Filter aliases
+
+A filter can be registered under a public name and resolved to an internal one: the client sends
+the public name and the integration maps the internal one. It is the counterpart of the internal
+name of spatie/laravel-query-builder.
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_filter_with_alias("q", "search")
+    .resolve_str("filter[q]=hello")?;
+
+// The plan carries the internal name: the column map maps it.
+assert_eq!(plan.filters[0].field, "search");
+# Ok(()) }
+```
+
+The public name stays the only thing the client can send: a name that is not registered is a
+`DisallowedFilter`. Registering a matching mode after the alias keeps it.
+
 ## Pagination
 
 Pagination is **denied by default**: a request with `page[...]` fails until you enable it.
@@ -875,7 +897,7 @@ status of every topic is one of:
 | Filter of a relation | `whereHas` over the relation | `allow_relation_filter("posts.title")` and `apply_relation_filters` | Covered |
 | `scope` filter | `AllowedFilter::scope` | `allow_scope_filter`, with the handler that builds the condition | Covered |
 | `trashed` filter | `AllowedFilter::trashed` | `allow_trashed_filter`, with the soft-delete column of the column map | Covered |
-| Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | Not supported | Gap ([#44](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/44)) |
+| Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | `allow_filter_with_alias`, and the plan carries the internal name | Covered |
 | `nullable` filter | `AllowedFilter::nullable` | Not supported | Gap ([#45](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/45)) |
 | Required filter | Not available | `allow_required_filter`, with the `MissingRequiredFilter` error | Own extension |
 

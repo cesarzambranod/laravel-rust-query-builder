@@ -1194,6 +1194,30 @@ mod tests {
         assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
     }
 
+    // #44
+    #[test]
+    fn an_aliased_filter_is_mapped_with_the_internal_name() {
+        struct InternalMap;
+        impl ColumnMap for InternalMap {
+            type Entity = Entity;
+            fn column(&self, name: &str) -> Option<Column> {
+                match name {
+                    "search" => Some(Column::Status),
+                    _ => None,
+                }
+            }
+        }
+
+        let raw = RawQueryParams::parse("filter[q]=active").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter_with_alias("q", "search")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &InternalMap).unwrap());
+        assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
+    }
+
     #[test]
     fn applies_in_for_multiple_exact_values() {
         let raw = RawQueryParams::parse("filter[status]=active,pending").unwrap();
