@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.8.0 - 2026-12-10
+
+### Added
+
+- Scope filters: `QueryBuilder::allow_scope_filter` registers a filter whose handler receives the
+  values the client sent and the matching of the filter, so one handler can serve an exact and a
+  partial scope. It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::scope`.
+  The scope is applied by the adapters like a custom filter, and it cannot be scoped to a
+  relation nor be a member of a filter group.
+- Soft-delete filters: `QueryBuilder::allow_trashed_filter` chooses the deleted rows:
+  `filter[trashed]=with` keeps the deleted rows and the rows that are not, `only` keeps only the
+  deleted ones and `without` keeps only the rows that are not deleted. The core resolves the
+  value into a `TrashedMode` and validates it: an unknown value or several values are an
+  `InvalidFilterValue`. The application owns the soft-delete column: the adapters ask the column
+  map for it with `trashed_column`, and a map without one rejects the filter instead of running
+  the query without it.
+- Filter aliases: `QueryBuilder::allow_filter_with_alias` registers a filter under a public name
+  and resolves it to an internal one. The client sends the public name and the plan carries the
+  internal name, so the integrations map it without knowing the public one.
+- Nullable filters: `QueryBuilder::allow_nullable_filter` registers a filter that accepts an
+  empty value: the empty value reaches the plan and the handler like any other value, so the
+  application decides what it means. A filter that did not opt in still rejects an empty value
+  with a `MalformedQuery`.
+- Aggregate includes: `allow_sum_include`, `allow_max_include`, `allow_min_include` and
+  `allow_avg_include` project the aggregate of a relation next to the root row
+  (`include=postsSum` and friends). The SeaORM adapter projects it with the Laravel alias
+  (`posts_sum`, `posts_max`, `posts_min` and `posts_avg`) and the Laravel Rust adapter hands it
+  to the relation map, which applies it with the typed relations.
+- Custom includes: `QueryBuilder::allow_custom_include` registers an include that the
+  application resolves itself (`include=postsTotal`). The SeaORM adapter hands the select and the
+  name of the include to the relation map; the Laravel Rust adapter hands the query and the path
+  of the include.
+
+### Changed
+
+- The parser keeps the empty value of a filter and the builder decides whether the filter accepts
+  it: the allowlist is what knows it, the same reason the value splitting moved to the builder in
+  0.7.0.
+- `FilterMode` has two new variants: `Scope`, with the handler and the matching, and `Trashed`,
+  with the resolved mode. The matches of the crate that were exhaustive over `FilterMode` need a
+  new arm.
+- `RelationFilterMode` is now an alias of `FilterMatchMode`, the matching shared with the scope
+  filters. The name keeps working.
+- The `ColumnMap` traits of both adapters have a `trashed_column` method, with a default of
+  `None`: an entity without soft deletes has no trashed filter.
+- The `RelationMap` trait of SeaORM has an `aggregate_subquery` method and a `custom_include`
+  method, and the `RelationMap` trait of Laravel Rust has an `include_aggregate` method and an
+  `include_custom` method. All four have a default of `None`, so the existing implementations keep
+  working.
+- The plan carries the internal name of an aliased filter in `AppliedFilter::field`, and the
+  internal name of a group member in `FilterGroupMember::field`.
+
 ## 0.7.0 - 2026-12-10
 
 ### Added
