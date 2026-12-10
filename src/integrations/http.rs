@@ -54,4 +54,19 @@ mod tests {
         let err = super::resolve_pairs(&builder, &pairs).err().unwrap();
         assert_eq!(err, QueryBuilderError::DisallowedFilter("status".into()));
     }
+
+    #[test]
+    fn parses_pairs_into_raw_params() {
+        let params = super::params_from_pairs(&[
+            ("filter[status]".to_string(), "active,pending".to_string()),
+            ("sort".to_string(), "-id".to_string()),
+        ])
+        .unwrap();
+
+        let status = params.filters.get("status").unwrap();
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[0], "active");
+        assert_eq!(status[1], "pending");
+        assert_eq!(params.sorts, ["-id"]);
+    }
 }

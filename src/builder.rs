@@ -1410,4 +1410,11 @@ mod tests {
         assert_eq!(plan.filters[1].field, "status");
         assert_eq!(plan.filters[1].values, ["active"]);
     }
+
+    #[test]
+    fn default_builder_is_an_empty_allowlist() {
+        let builder = QueryBuilder::<FakeQuery>::default();
+        let err = builder.resolve_str("filter[age]=21").err().unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedFilter("age".into()));
+    }
 }
