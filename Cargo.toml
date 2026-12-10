@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-query-builder"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Type-safe, allowlist-driven query building from HTTP query strings for Laravel Rust"

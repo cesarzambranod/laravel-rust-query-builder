@@ -20,18 +20,18 @@ Inspired by [spatie/laravel-query-builder](https://github.com/spatie/laravel-que
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = "0.7"
+laravel-rust-query-builder = "0.8"
 ```
 
 The optional adapters are behind features:
 
 ```toml
 # SeaORM
-laravel-rust-query-builder = { version = "0.7", features = ["sea-orm"] }
+laravel-rust-query-builder = { version = "0.8", features = ["sea-orm"] }
 sea-orm = "1"
 
 # Laravel Rust
-laravel-rust-query-builder = { version = "0.7", features = ["laravel-rust"] }
+laravel-rust-query-builder = { version = "0.8", features = ["laravel-rust"] }
 laravel-rust = { version = "=0.2.0", features = ["database-postgres"] }
 ```
 
