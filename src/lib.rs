@@ -18,4 +18,4 @@ pub use plan::{
     AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
     ResolvedPagination, ResolvedQueryPlan, SortDirection,
 };
-pub use query_params::{PageRequest, RawQueryParams};
+pub use query_params::{PageRequest, ParseOptions, RawQueryParams};
