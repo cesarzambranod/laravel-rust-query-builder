@@ -97,6 +97,39 @@ Three pieces make up the whole flow:
 | `page[number]` | `page[number]=2` | 1-based page number |
 | `page[size]` | `page[size]=15` | Rows per page, capped by `max_page_size` |
 
+## Configuration
+
+The parameter names are configurable, so the query string can coexist with the other
+parameters of your API. The bracket notation is derived from the name: the filter named `f`
+is read as `f[name]=value`.
+
+```rust
+use laravel_rust_query_builder::{ParseOptions, QueryBuilder, RawQueryParams, SortDirection};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let options = ParseOptions::default()
+    .with_filter("f")
+    .with_sort("s")
+    .with_include("i")
+    .with_fields("fl")
+    .with_page("p");
+
+let raw = RawQueryParams::parse_with("f[status]=active&s=-id", &options)?;
+assert_eq!(raw.filters.get("status").unwrap(), &["active".to_string()]);
+
+let plan = QueryBuilder::<()>::new()
+    .allow_filter("status")
+    .allow_sort("id")
+    .resolve(&raw)?;
+
+assert_eq!(plan.filters[0].field, "status");
+assert_eq!(plan.sorts[0].direction, SortDirection::Desc);
+# Ok(()) }
+```
+
+The parameters that do not match the configured names are ignored, exactly as the unknown
+parameters are with the default names.
+
 ## Filters
 
 Every filter is registered by name. The client cannot invent one.
@@ -235,6 +268,114 @@ assert_eq!(mixed.filters[0].values, ["post"]);
 
 let ignored = builder.resolve_str("filter[kind]=all")?;
 assert!(ignored.filters.is_empty());
+# Ok(()) }
+```
+
+### Value delimiter
+
+The values of a filter are separated by a comma. The delimiter is configurable, globally or
+for one filter, and the splitting can be disabled so a value that contains commas stays
+whole.
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+// The global delimiter replaces the comma.
+let plan = QueryBuilder::<()>::new()
+    .allow_filter("voltage")
+    .value_delimiter(Some('|'))
+    .resolve_str("filter[voltage]=12,4V|4,7V")?;
+assert_eq!(plan.filters[0].values, ["12,4V", "4,7V"]);
+
+// One filter can override the global delimiter.
+let plan = QueryBuilder::<()>::new()
+    .allow_filter("voltage")
+    .value_delimiter(Some(';'))
+    .allow_filter_with_delimiter("voltage", '|')
+    .resolve_str("filter[voltage]=12,4V|4,7V")?;
+assert_eq!(plan.filters[0].values, ["12,4V", "4,7V"]);
+
+// Without a delimiter the value is used as it is.
+let plan = QueryBuilder::<()>::new()
+    .allow_filter("name")
+    .value_delimiter(None)
+    .resolve_str("filter[name]=a,b")?;
+assert_eq!(plan.filters[0].values, ["a,b"]);
+# Ok(()) }
+```
+
+The delimiter only applies to the filter values: the sorts, the includes and the fields are
+always separated by commas.
+
+### Filter groups
+
+A group addresses several filters with one parameter. The members keep the mode they were
+registered with, and the group decides how they are combined.
+
+```rust
+use laravel_rust_query_builder::{FilterGroup, QueryBuilder};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_partial_filter("first_name")
+    .allow_partial_filter("last_name")
+    .allow_filter_group("q", FilterGroup::or(["first_name", "last_name"]))
+    .resolve_str("filter[q]=John")?;
+
+assert_eq!(plan.groups[0].name, "q");
+assert_eq!(plan.groups[0].values, ["John"]);
+assert_eq!(plan.groups[0].members.len(), 2);
+# Ok(()) }
+```
+
+The SeaORM adapter builds `(a OR b)` for an OR group and `(a AND b)` for an AND group; the
+Laravel Rust adapter builds the same conditions with `any()` and `all()`. The groups are
+combined with each other with `AND`.
+
+The members must be allowed filters of their own: a member that is not allowed is a
+`DisallowedFilter`. A member with a custom handler cannot take part in a group, because a
+custom handler mutates the query instead of building a condition.
+
+### Relation-scoped filters
+
+A filter whose name carries a relation path keeps the root rows that have a related row
+matching the values: `filter[posts.title]=hello` filters the posts that have a related row
+whose title is `hello`.
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_filter("posts.title")
+    .resolve_str("filter[posts.title]=hello")?;
+
+assert_eq!(plan.filters[0].column(), "title");
+assert_eq!(plan.filters[0].relation.as_ref().unwrap()[0], "posts");
+# Ok(()) }
+```
+
+The name never becomes an identifier: the application owns the relation. The SeaORM adapter
+applies the filter as a correlated `EXISTS` through `RelationFilterMap`, and the Laravel Rust
+adapter applies it with `has_where` through the `RelationMap`.
+
+### Required filters
+
+A required filter must be present in the request. This is an **own extension**, not parity
+with Spatie: `spatie/laravel-query-builder` 7.3.10 has no `required()` filter.
+
+```rust
+use laravel_rust_query_builder::{QueryBuilder, QueryBuilderError};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let builder = QueryBuilder::<()>::new().allow_required_filter("tenant");
+
+let err = builder.resolve_str("").err().unwrap();
+assert_eq!(err, QueryBuilderError::MissingRequiredFilter("tenant".into()));
+
+let plan = builder.resolve_str("filter[tenant]=acme")?;
+assert_eq!(plan.filters[0].values, ["acme"]);
 # Ok(()) }
 ```
 
@@ -587,6 +728,84 @@ and its builder does not expose `select`, so the projection cannot be applied to
 fields stay in the plan (`plan.fields_for_resource("comments")`), but the query does not
 select them. Use a `db::table` query with your own `FromRow` type when you need a custom
 projection.
+
+## Parity with spatie/laravel-query-builder
+
+The reference is `spatie/laravel-query-builder` 7.3.10 (commit `0593f3d`, 2026-12-03). The
+status of every topic is one of:
+
+- **Covered**: the crate offers the same behaviour.
+- **Intentional**: the crate behaves differently on purpose, and the reason is in the
+  decisions of the project.
+- **Gap**: Spatie has it and the crate does not; the issue that follows it tracks the work.
+
+### Filters
+
+| Topic | spatie 7.3.10 | This crate | Status |
+| --- | --- | --- | --- |
+| Filter registered by name | `partial` | `Exact` | Intentional |
+| Filter values | Split by `,`, not trimmed | Split by the configured delimiter, trimmed, empty tokens dropped | Intentional |
+| Comparison operator | `AllowedFilter::operator` | `allow_filter_with_operator`; the client never chooses it | Covered |
+| Dynamic operator | The client can send the SQL fragment | Not supported | Intentional |
+| `beginsWith` / `endsWith` | `AllowedFilter::beginsWith` / `endsWith` | `allow_begins_with_filter` / `allow_ends_with_filter` | Covered |
+| Default value | `AllowedFilter::default` | `allow_filter_with_default` | Covered |
+| Ignored values | `AllowedFilter::ignore` | `allow_filter_ignoring` | Covered |
+| Group of filters | `AllowedFilter::groupOr` / `groupAnd` | `allow_filter_group` with `FilterGroup::or` / `and` | Covered |
+| Filter of a relation | `whereHas` over the relation | `allow_filter("posts.title")` and `apply_relation_filters` | Covered |
+| `scope` filter | `AllowedFilter::scope` | Not supported | Gap ([#42](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/42)) |
+| `trashed` filter | `AllowedFilter::trashed` | Not supported | Gap ([#43](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/43)) |
+| Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | Not supported | Gap ([#44](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/44)) |
+| `nullable` filter | `AllowedFilter::nullable` | Not supported | Gap ([#45](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/45)) |
+| Required filter | Not available | `allow_required_filter`, with the `MissingRequiredFilter` error | Own extension |
+
+### Sorts
+
+| Topic | spatie 7.3.10 | This crate | Status |
+| --- | --- | --- | --- |
+| `sort=-created_at` | `-` means descending | Same | Covered |
+| `sort=--name` | Accepted as `name` descending | `DisallowedSort` | Intentional |
+| Custom sort | `AllowedSort::custom` | `allow_custom_sort` | Covered |
+| Default sort | `default_sort` | `default_sort` | Covered |
+| Empty `sort=` | Treated as absent | `MalformedQuery` | Intentional |
+
+### Includes
+
+| Topic | spatie 7.3.10 | This crate | Status |
+| --- | --- | --- | --- |
+| Relation include | `include=posts` | `allow_include` | Covered |
+| Nested includes | `posts.comments` also allows `posts` | Exact match | Intentional |
+| Count include | `include=postsCount` | `allow_count_include` | Covered |
+| Exists include | `include=postsExists` | `allow_exists_include` | Covered |
+| `Min`/`Max`/`Sum`/`Avg` includes | `include=postsSum` and friends | Not supported | Gap ([#46](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/46)) |
+| Custom include | `AllowedInclude::custom` | Not supported | Gap ([#47](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/47)) |
+
+### Fields
+
+| Topic | spatie 7.3.10 | This crate | Status |
+| --- | --- | --- | --- |
+| Root fields | `fields=id,name` | `allow_root_fields` | Covered |
+| Fields of a relation | `fields[posts]=id,title` | `allow_fields` and the SeaORM `relation_select` | Covered |
+| Projection of a relation in Laravel Rust | The framework projects the fields | Not projected: `Builder<Model>` does not expose `select` | Intentional |
+| Fields of a relation that is not included | Ignored | Rejected with `MalformedQuery` | Covered |
+
+### Pagination
+
+| Topic | spatie 7.3.10 | This crate | Status |
+| --- | --- | --- | --- |
+| `page[number]` and `page[size]` | `paginate()` | `allow_pagination`, `default_page_size` | Covered |
+| Maximum page size | The application clamps it | `max_page_size` | Covered |
+| Values that no engine can represent | The driver fails | Rejected with `InvalidPaginationValue` | Covered |
+| Unknown `page[...]` key | Ignored | `MalformedQuery` | Intentional |
+
+### Other differences
+
+| Topic | spatie 7.3.10 | This crate | Status |
+| --- | --- | --- | --- |
+| Parameter names | Configurable in `config/query-builder.php` | Configurable with `ParseOptions` | Covered |
+| Value delimiter | Configurable in `config/query-builder.php` | Configurable with `value_delimiter` | Covered |
+| Error messages | HTTP 400 with the rejected and the allowed names | A typed error that names the rejected one and never reveals the allowlist | Intentional |
+| Value types | `'true'` and `'false'` are cast to booleans | Strings; the handler validates them | Intentional |
+| Permissive mode | `disable_invalid_*_query_exception` | Always strict | Intentional |
 
 ## Errors and HTTP status codes
 
