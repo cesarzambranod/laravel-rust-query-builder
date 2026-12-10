@@ -220,6 +220,56 @@ where
     Ok(select)
 }
 
+/// The fields selected for a relation of the plan.
+///
+/// The relation must be included in the plan and must have selected fields: the fields of a
+/// relation that is not loaded would be ignored silently.
+pub fn relation_fields<'a, E>(
+    plan: &'a ResolvedQueryPlan<Select<E>>,
+    relation: &str,
+) -> Result<&'a [String], QueryBuilderError>
+where
+    E: EntityTrait,
+{
+    let included = plan.includes.iter().any(|path| {
+        path.segments()
+            .first()
+            .is_some_and(|segment| segment == relation)
+    });
+    if !included {
+        return Err(QueryBuilderError::MalformedQuery(format!(
+            "the relation `{relation}` has selected fields but it is not included"
+        )));
+    }
+    plan.fields_for_resource(relation)
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            QueryBuilderError::MalformedQuery(format!(
+                "the relation `{relation}` has no selected fields"
+            ))
+        })
+}
+
+/// Builds the select that loads a relation with only the columns the client selected.
+///
+/// The result is a `Select`, which SeaORM's `LoaderTrait` accepts as the statement of the
+/// relation: the relation is loaded with the projected columns.
+pub fn relation_select<Related, M>(
+    select: Select<Related>,
+    fields: &[String],
+    map: &M,
+) -> Result<Select<Related>, QueryBuilderError>
+where
+    Related: EntityTrait,
+    M: ColumnMap<Entity = Related>,
+{
+    let mut select = select.select_only();
+    for field in fields {
+        select = select.column(mapped_column::<M>(map, field, "relation field selection")?);
+    }
+    Ok(select)
+}
+
 /// Clamps a limit/offset to the range every SQL engine accepts.
 ///
 /// Plans built through the builder are already bounded by
@@ -835,6 +885,53 @@ mod tests {
         let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
         assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
         assert!(!s.contains("EXISTS"), "sql: {s}");
+    }
+
+    // #39
+    #[test]
+    fn the_fields_of_a_relation_are_projected_in_its_select() {
+        let raw = RawQueryParams::parse("include=comments&fields[comments]=id,name").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_include("comments")
+            .allow_fields("comments", ["id", "name"])
+            .resolve(&raw)
+            .unwrap();
+
+        let fields = relation_fields(&plan, "comments").unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0], "id");
+        assert_eq!(fields[1], "name");
+
+        // The select is the statement the application loads the relation with.
+        let s = sql(relation_select(Entity::find(), fields, &Map).unwrap());
+        assert!(
+            s.contains(r#"SELECT "posts"."id", "posts"."name""#),
+            "sql: {s}"
+        );
+    }
+
+    #[test]
+    fn the_fields_of_a_relation_that_is_not_included_are_rejected() {
+        let raw = RawQueryParams::parse("fields[comments]=id").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_fields("comments", ["id"])
+            .resolve(&raw)
+            .unwrap();
+
+        let err = relation_fields(&plan, "comments").err().unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_relation_without_selected_fields_is_rejected() {
+        let raw = RawQueryParams::parse("include=comments").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_include("comments")
+            .resolve(&raw)
+            .unwrap();
+
+        let err = relation_fields(&plan, "comments").err().unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
     }
 
     #[test]

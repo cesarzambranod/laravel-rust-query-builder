@@ -489,6 +489,23 @@ impl RelationMap for PostRelations {
 let select = apply_includes(post::Entity::find(), &plan, &PostRelations)?;
 ```
 
+The fields of a relation are applied to the statement you load it with:
+
+```rust,ignore
+use laravel_rust_query_builder::integrations::sea_orm::{relation_fields, relation_select};
+
+// The relation must be included in the plan.
+let fields = relation_fields(&plan, "comments")?;
+let statement = relation_select(comment::Entity::find(), fields, &CommentColumns)?;
+
+// `statement` is a `Select`, which SeaORM's `LoaderTrait` accepts as the relation statement.
+let comments = posts.load_many(statement, &db).await?;
+```
+
+`relation_fields` returns an error when the relation is not included in the plan or when it has
+no selected fields: a request that asks for the fields of a relation that is not loaded is
+rejected instead of being ignored silently.
+
 ### Laravel Rust
 
 Enable the `laravel-rust` feature (and a database driver on your `laravel-rust` dependency) and
@@ -565,8 +582,11 @@ fn resolve_posts(request: &Request) -> Result<Builder<Post>, Box<dyn std::error:
 }
 ```
 
-`fields` stay available in the plan but are not projected onto `Builder<Model>`, which hydrates the
-complete model. Use a `db::table` query and your own `FromRow` type for custom projections.
+`fields` are **not** projected onto `Builder<Model>`: Laravel Rust hydrates the complete model
+and its builder does not expose `select`, so the projection cannot be applied to it. The
+fields stay in the plan (`plan.fields_for_resource("comments")`), but the query does not
+select them. Use a `db::table` query with your own `FromRow` type when you need a custom
+projection.
 
 ## Errors and HTTP status codes
 
