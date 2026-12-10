@@ -795,4 +795,41 @@ mod tests {
         let s = sql(q);
         assert!(s.contains(r#""id" IN (1, 2)"#));
     }
+
+    #[test]
+    fn typed_exact_filter_mut_validates_before_mutating_the_select() {
+        let mut select = Entity::find();
+
+        let err = apply_typed_exact_filter_mut(
+            &mut select,
+            Column::Id,
+            "id",
+            &["1".into(), "nope".into()],
+            |v| v.parse::<i32>().map_err(|e| e.to_string()),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+
+        // The values were parsed before the mutation, so the select is still untouched.
+        let s = sql(select.clone());
+        assert!(!s.contains(r#""id" IN"#), "sql: {s}");
+
+        apply_typed_exact_filter_mut(
+            &mut select,
+            Column::Id,
+            "id",
+            &["1".into(), "2".into()],
+            |v| v.parse::<i32>().map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        let s = sql(select);
+        assert!(s.contains(r#""id" IN (1, 2)"#), "sql: {s}");
+    }
+
+    #[test]
+    fn converts_sort_directions_to_sea_orm_orders() {
+        assert_eq!(to_sea_orm_order(SortDirection::Asc), sea_orm::Order::Asc);
+        assert_eq!(to_sea_orm_order(SortDirection::Desc), sea_orm::Order::Desc);
+    }
 }
