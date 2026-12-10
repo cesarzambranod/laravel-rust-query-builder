@@ -32,3 +32,6 @@ specs/
 
 # local worktrees
 .worktrees/
+
+# graphify knowledge graph output
+graphify-out/

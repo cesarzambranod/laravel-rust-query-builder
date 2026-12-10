@@ -8,14 +8,14 @@ It parses HTTP query strings, validates them against explicit allowlists (deny-b
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = "0.5"
+laravel-rust-query-builder = "0.6"
 ```
 
 Optional SeaORM adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.5", features = ["sea-orm"] }
+laravel-rust-query-builder = { version = "0.6", features = ["sea-orm"] }
 sea-orm = "1"
 ```
 
@@ -23,7 +23,7 @@ Optional Laravel Rust adapter:
 
 ```toml
 [dependencies]
-laravel-rust-query-builder = { version = "0.5", features = ["laravel-rust"] }
+laravel-rust-query-builder = { version = "0.6", features = ["laravel-rust"] }
 laravel-rust = { version = "=0.2.0", features = ["database-postgres"] }
 ```
 
@@ -32,7 +32,7 @@ Enable the database driver your application uses on `laravel-rust` (`database-po
 
 ## Features
 
-- `sea-orm` (optional): helpers to apply validated filters/sorts/root field selection/pagination to a `sea_orm::Select` (`ColumnMap`, `apply_filters_and_sorts`, `apply_pagination`, `apply_plan`, typed filter helpers).
+- `sea-orm` (optional): helpers to apply validated filters/sorts/root field selection/pagination to a `sea_orm::Select` (`ColumnMap`, `apply_filters_and_sorts`, `apply_pagination`, `apply_plan`, `apply_includes`, typed filter helpers).
 - `laravel-rust` (optional): helpers to resolve Laravel Rust requests and apply filters/sorts, pagination and typed includes to `Builder<Model>` (`resolve_request`, `ColumnMap`, `RelationMap`).
 
 ## What it does
@@ -59,6 +59,12 @@ Enable the database driver your application uses on `laravel-rust` (`database-po
 - An unknown `page[...]` key is malformed whatever its value is (`page[foo]=1` and `page[foo]=abc` are both `MalformedQuery`).
 - When both `default_page_size` and `max_page_size` are set, the effective default is the smaller of the two, so a server-side default above the cap cannot break every request; a client-supplied `page[size]` above the cap is still rejected.
 - A page number or page size whose resulting `LIMIT`/`OFFSET` does not fit in a signed 64-bit integer is rejected with `InvalidPaginationValue`, so no adapter can be handed a value the database cannot represent.
+- Partial filters are **case insensitive** and escape the `LIKE` metacharacters (\`, `%` and `_`), like spatie/laravel-query-builder. The SeaORM adapter emits `LOWER(column) LIKE LOWER(?) ESCAPE '\\'`; the Laravel Rust adapter uses its own escaped and case insensitive `contains`.
+- `begins_with` and `ends_with` filters are anchored patterns (`LIKE 'value%'` and `LIKE '%value'`), not the partial `LIKE '%value%'`. They are case insensitive and escaped in both adapters.
+- Comparison operators (`=`, `<>`, `<`, `<=`, `>`, `>=`) are registered by the application with `allow_filter_with_operator`. The client never chooses the operator. `!=` with several values is a `NOT IN` in SeaORM and a `NOT (IN (...))` in Laravel Rust, the predicate its query builder exposes.
+- A filter registered with a default value is applied when the parameter is absent from the request; a value sent by the client wins over the default.
+- Ignored values are dropped with a strict comparison, and when every value of the filter is ignored the filter is not applied at all.
+- Count and exists includes are requested as `include=postsCount` and `include=postsExists`. They resolve only when the count/exists include was allowed for that relation, and only for relations of the root resource.
 
 ## Example 1: core (parse -> allowlist -> plan)
 
@@ -298,6 +304,95 @@ assert!(matches!(
 # Ok(()) }
 ```
 
+## Example 6: comparison operators, default and ignored values, count includes
+
+```rust
+use laravel_rust_query_builder::{FilterOperator, IncludeKind, QueryBuilder};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_filter_with_operator("salary", FilterOperator::GreaterThanOrEqual)
+    .allow_filter_with_default("status", "active")
+    .allow_filter_ignoring("kind", ["all"])
+    .allow_count_include("posts")
+    .resolve_str("filter[salary]=300&filter[kind]=all,post&include=postsCount")?;
+
+// The filters are ordered by name, not by request order.
+assert_eq!(plan.filters[0].field, "kind");
+assert_eq!(plan.filters[0].values, ["post"]); // "all" is ignored
+assert_eq!(plan.filters[1].operator(), Some(FilterOperator::GreaterThanOrEqual));
+assert_eq!(plan.filters[2].field, "status");
+assert_eq!(plan.filters[2].values, ["active"]); // the default value
+
+assert_eq!(plan.includes[0].segments(), ["posts"]);
+assert_eq!(plan.includes[0].kind(), IncludeKind::Count);
+# Ok(()) }
+```
+
+The SeaORM adapter projects the count and the exists subqueries next to the root row, with the
+Laravel aliases (`comments_count`, `comments_exists`):
+
+```rust,ignore
+use laravel_rust_query_builder::integrations::sea_orm::{RelationMap, apply_includes};
+use sea_orm::sea_query::{BinOper, Expr, SelectStatement};
+
+struct Relations;
+
+impl RelationMap for Relations {
+    fn count_subquery(&self, relation: &str) -> Option<SelectStatement> {
+        match relation {
+            "comments" => Some(
+                comments::Entity::find()
+                    .select_only()
+                    .column_as(Expr::col(comments::Column::Id.as_column_ref()).count(), "count")
+                    .filter(sea_orm::Condition::any().add(
+                        Expr::col(comments::Column::PostId.as_column_ref())
+                            .binary(BinOper::Equal, Expr::col(post::Column::Id.as_column_ref())),
+                    ))
+                    .into_query(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn exists_subquery(&self, relation: &str) -> Option<SelectStatement> {
+        match relation {
+            "comments" => Some(
+                comments::Entity::find()
+                    .select_only()
+                    .column(comments::Column::Id)
+                    .filter(/* the same correlation */ sea_orm::Condition::all())
+                    .into_query(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+let select = apply_includes(post::Entity::find(), &plan, &Relations)?;
+`
+
+The Laravel Rust adapter maps them to the generated `with_count`/`with_exists`:
+
+```rust,ignore
+impl RelationMap<Post> for PostRelations {
+    fn include(&self, query: Builder<Post>, path: &IncludePath) -> Option<Builder<Post>> {
+        match path.segments() {
+            [relation] if relation == "comments" => Some(query.with(Post::comments)),
+            _ => None,
+        }
+    }
+
+    fn include_count(&self, query: Builder<Post>, path: &IncludePath) -> Option<Builder<Post>> {
+        Some(query.with_count(Post::comments))
+    }
+
+    fn include_exists(&self, query: Builder<Post>, path: &IncludePath) -> Option<Builder<Post>> {
+        Some(query.with_exists(Post::comments))
+    }
+}
+```
+
 ## Custom handlers
 
 Handlers validate/apply values against your query context type (`Ctx`). The core never executes SQL.
@@ -343,6 +438,7 @@ QueryBuilder::<FakeQuery>::new().apply_custom_handlers(&mut ctx, &plan)?; // app
 - **Pagination is validated in the core and applied by adapters.** `page[number]` and `page[size]` are parsed and bounded before a plan exists; `ResolvedPagination` exposes `page`, `per_page` and `offset()`. The core builds no SQL. SeaORM's `apply_pagination` (and `apply_plan`) map it to `LIMIT`/`OFFSET`; Laravel Rust's `apply_pagination` maps it to `Builder::limit`/`offset`.
 - **Pagination values are bounded to what a database can represent.** The core rejects a page size or offset above `i64::MAX` (`MAX_PAGINATION_VALUE`) with `InvalidPaginationValue`, and the adapters clamp `LIMIT`/`OFFSET` to the same bound. A hand-built plan can therefore never make a driver panic.
 - **`apply_plan` projects root fields only.** `plan.includes` and `plan.fields[relation]` are validated and carried by the plan, but relation loading and per-relation projection are entity-specific in SeaORM. `include_column` maps the first include segment to an explicitly mapped root column; it does not load relations or guarantee a query count. `apply_plan` applies filters, sorts and the root projection (`fields=id,name`); the application/entity layer handles includes and relation fields with its eager-loading strategy.
+- **Count and exists includes are projected, not eager-loaded.** A count/exists include is a correlated subquery, not a relation: the SeaORM `apply_includes` projects it as `comments_count`/`comments_exists` and the Laravel Rust `RelationMap::include_count`/`include_exists` map it to `with_count`/`with_exists`. The application owns the subquery (it knows the related entity, the foreign key and the correlated column); the crate only projects it with the right alias. Neither adapter promises a specific query count: the N+1 caveat of the application eager-loading strategy still applies.
 - **Custom handlers follow `validate()` + `apply()`.** `resolve()` runs every custom handler's `validate()` before a plan exists, so no `Ctx` is touched until the whole query is known to be valid; `apply()` only mutates. A handler that implements only `apply()` and fails mid-way may leave `Ctx` partially mutated: discard it. For typed SeaORM filters, `apply_typed_exact_filter` / `apply_typed_exact_filter_mut` parse every value before mutating the `Select`.
 - **Errors carry context; the application picks the status.** Every `QueryBuilderError` variant exposes the rejected identifier (field, path or value) and a reason, and none reveals the allowlist. A typical mapping is `Disallowed*` (including `DisallowedPagination`) and `MalformedQuery` → `400 Bad Request`, `InvalidFilterValue` and `InvalidPaginationValue` → `422 Unprocessable Entity`, and `UnmappedColumn` → `500 Internal Server Error`. `DisallowedField` includes the root or named resource (`fields[posts]`). SeaORM and Laravel Rust report a missing `ColumnMap` entry as `UnmappedColumn`; treat it as a server configuration bug, not client input. Laravel Rust relation mappings that are absent from a `RelationMap` remain `MalformedQuery`.
 

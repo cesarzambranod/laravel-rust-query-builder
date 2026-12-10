@@ -1,6 +1,7 @@
 //! The validated structures a [`QueryBuilder`](crate::builder::QueryBuilder) produces.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::builder::{FilterHandler, SortHandler};
@@ -24,12 +25,55 @@ pub struct AppliedSort<Ctx> {
     pub handler: Option<Arc<dyn SortHandler<Ctx>>>,
 }
 
+/// A comparison operator a filter applies to its column.
+///
+/// The operators mirror the ones spatie/laravel-query-builder exposes through
+/// `AllowedFilter::operator`: the client never chooses the operator, the application registers
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterOperator {
+    /// `=`
+    Equal,
+    /// `<>`
+    NotEqual,
+    /// `<`
+    LessThan,
+    /// `<=`
+    LessThanOrEqual,
+    /// `>`
+    GreaterThan,
+    /// `>=`
+    GreaterThanOrEqual,
+}
+
+impl fmt::Display for FilterOperator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Equal => "=",
+            Self::NotEqual => "<>",
+            Self::LessThan => "<",
+            Self::LessThanOrEqual => "<=",
+            Self::GreaterThan => ">",
+            Self::GreaterThanOrEqual => ">=",
+        })
+    }
+}
+
 /// How an allowed filter interprets its values.
 pub enum FilterMode<Ctx> {
     /// Values match the column exactly.
     Exact,
     /// Values match the column partially; the integration builds the pattern.
     Partial,
+    /// Values match the beginning of the column.
+    BeginsWith,
+    /// Values match the end of the column.
+    EndsWith,
+    /// Values are compared with an explicit comparison operator.
+    Operator {
+        /// The comparison the integration applies.
+        operator: FilterOperator,
+    },
     /// A handler validates the values and applies the filter itself.
     Custom(Arc<dyn FilterHandler<Ctx>>),
 }
@@ -42,6 +86,23 @@ pub struct AppliedFilter<Ctx> {
     pub mode: FilterMode<Ctx>,
     /// The values, in the order received.
     pub values: Vec<String>,
+}
+
+impl<Ctx> AppliedFilter<Ctx> {
+    /// The comparison operator of the filter, when it has one.
+    ///
+    /// Exact filters compare with `=`; partial, prefix, suffix and custom filters have no
+    /// operator.
+    pub fn operator(&self) -> Option<FilterOperator> {
+        match &self.mode {
+            FilterMode::Exact => Some(FilterOperator::Equal),
+            FilterMode::Operator { operator } => Some(*operator),
+            FilterMode::Partial
+            | FilterMode::BeginsWith
+            | FilterMode::EndsWith
+            | FilterMode::Custom(_) => None,
+        }
+    }
 }
 
 /// The largest page size or offset the core accepts.
@@ -68,19 +129,47 @@ impl ResolvedPagination {
     }
 }
 
+/// What an include does with its relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum IncludeKind {
+    /// Eager-load the related rows.
+    #[default]
+    Relation,
+    /// Count the related rows.
+    Count,
+    /// Check whether related rows exist.
+    Exists,
+}
+
 /// A validated include path, split into relation names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncludePath(Vec<String>);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IncludePath {
+    segments: Vec<String>,
+    kind: IncludeKind,
+}
 
 impl IncludePath {
     /// Builds a path from its relation names, outermost first.
     pub fn new(segments: Vec<String>) -> Self {
-        Self(segments)
+        Self {
+            segments,
+            kind: IncludeKind::Relation,
+        }
+    }
+
+    /// Builds a path that counts the related rows, or checks whether they exist.
+    pub fn with_kind(segments: Vec<String>, kind: IncludeKind) -> Self {
+        Self { segments, kind }
     }
 
     /// The relation names, outermost first.
     pub fn segments(&self) -> &[String] {
-        &self.0
+        &self.segments
+    }
+
+    /// What the include does with the relation.
+    pub fn kind(&self) -> IncludeKind {
+        self.kind
     }
 }
 
@@ -202,6 +291,28 @@ mod tests {
     fn include_path_keeps_segments_in_order() {
         let path = IncludePath::new(vec!["posts".into(), "comments".into()]);
         assert_eq!(path.segments(), ["posts", "comments"]);
+    }
+
+    #[test]
+    fn filter_operator_renders_its_sql_symbol() {
+        assert_eq!(FilterOperator::Equal.to_string(), "=");
+        assert_eq!(FilterOperator::NotEqual.to_string(), "<>");
+        assert_eq!(FilterOperator::LessThan.to_string(), "<");
+        assert_eq!(FilterOperator::LessThanOrEqual.to_string(), "<=");
+        assert_eq!(FilterOperator::GreaterThan.to_string(), ">");
+        assert_eq!(FilterOperator::GreaterThanOrEqual.to_string(), ">=");
+    }
+
+    #[test]
+    fn applied_filter_reports_its_comparison_operator() {
+        let filter = AppliedFilter::<FakeQuery> {
+            field: "salary".into(),
+            mode: FilterMode::Operator {
+                operator: FilterOperator::GreaterThanOrEqual,
+            },
+            values: vec!["300".into()],
+        };
+        assert_eq!(filter.operator(), Some(FilterOperator::GreaterThanOrEqual));
     }
 
     #[test]

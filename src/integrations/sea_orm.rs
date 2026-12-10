@@ -3,12 +3,15 @@
 //! This stays small on purpose: the core produces a validated [`crate::plan::ResolvedQueryPlan`],
 //! and you map its parts to SeaORM columns/relations you trust. No SQL strings are built here.
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select, Value};
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select, Value,
+    sea_query::{BinOper, Expr, Func, SelectStatement, SimpleExpr},
+};
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, IncludePath, MAX_PAGINATION_VALUE, ResolvedQueryPlan,
-    SortDirection,
+    AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
+    MAX_PAGINATION_VALUE, ResolvedQueryPlan, SortDirection,
 };
 
 /// Resolves an allowlisted filter/sort/field name to a SeaORM column.
@@ -77,6 +80,63 @@ where
         ))
 }
 
+/// Resolves an allowed count or exists include to a correlated SeaORM subquery.
+///
+/// The application owns the subquery: it knows the related entity, the foreign key and the
+/// column the root row correlates on. The crate only projects it with the right alias.
+pub trait RelationMap {
+    /// The subquery that counts the related rows of `relation` for each root row.
+    fn count_subquery(&self, relation: &str) -> Option<SelectStatement>;
+
+    /// The subquery that is true when `relation` has rows for each root row.
+    fn exists_subquery(&self, relation: &str) -> Option<SelectStatement>;
+}
+
+/// Applies the count and exists includes of the plan as projected columns.
+///
+/// The alias follows Laravel: `commentsCount` is projected as `comments_count` and
+/// `commentsExists` as `comments_exists`. Relation includes are ignored: eager loading is a
+/// separate step in SeaORM.
+pub fn apply_includes<E, M>(
+    mut select: Select<E>,
+    plan: &ResolvedQueryPlan<Select<E>>,
+    map: &M,
+) -> Result<Select<E>, QueryBuilderError>
+where
+    E: EntityTrait,
+    M: RelationMap,
+{
+    for include in &plan.includes {
+        let Some(relation) = include.segments().last() else {
+            continue;
+        };
+        match include.kind() {
+            IncludeKind::Relation => {}
+            IncludeKind::Count => {
+                let subquery = map.count_subquery(relation).ok_or_else(|| {
+                    QueryBuilderError::MalformedQuery(format!(
+                        "no SeaORM count mapping for `{relation}`"
+                    ))
+                })?;
+                let expr =
+                    SimpleExpr::SubQuery(None, Box::new(subquery.into_sub_query_statement()));
+                let alias = format!("{relation}_count");
+                select = select.column_as(expr, alias.as_str());
+            }
+            IncludeKind::Exists => {
+                let subquery = map.exists_subquery(relation).ok_or_else(|| {
+                    QueryBuilderError::MalformedQuery(format!(
+                        "no SeaORM exists mapping for `{relation}`"
+                    ))
+                })?;
+                let alias = format!("{relation}_exists");
+                select = select.column_as(Expr::exists(subquery), alias.as_str());
+            }
+        }
+    }
+    Ok(select)
+}
+
 /// Clamps a limit/offset to the range every SQL engine accepts.
 ///
 /// Plans built through the builder are already bounded by
@@ -107,10 +167,72 @@ where
         }
         FilterMode::Partial => {
             let col = mapped_column::<M>(map, &filter.field, "filter")?;
-            let mut cond = sea_orm::Condition::any();
+            let mut cond = Condition::any();
             for value in &filter.values {
-                cond = cond.add(col.contains(value));
+                let pattern = format!("%{}%", escape_like_pattern(value));
+                cond = cond.add(like_condition(col, pattern));
             }
+            Ok(select.filter(cond))
+        }
+        FilterMode::BeginsWith => {
+            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let mut cond = Condition::any();
+            for value in &filter.values {
+                let pattern = format!("{}%", escape_like_pattern(value));
+                cond = cond.add(like_condition(col, pattern));
+            }
+            Ok(select.filter(cond))
+        }
+        FilterMode::EndsWith => {
+            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let mut cond = Condition::any();
+            for value in &filter.values {
+                let pattern = format!("%{}", escape_like_pattern(value));
+                cond = cond.add(like_condition(col, pattern));
+            }
+            Ok(select.filter(cond))
+        }
+        FilterMode::Operator { operator } => {
+            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let values: Vec<Value> = filter.values.iter().cloned().map(Value::from).collect();
+            let cond = match operator {
+                FilterOperator::Equal => match values.as_slice() {
+                    [one] => Condition::any().add(col.eq(one.clone())),
+                    _ => Condition::any().add(col.is_in(values)),
+                },
+                FilterOperator::NotEqual => match values.as_slice() {
+                    [one] => Condition::any().add(col.ne(one.clone())),
+                    _ => Condition::any().add(col.is_not_in(values)),
+                },
+                FilterOperator::LessThan => {
+                    let mut cond = Condition::all();
+                    for value in values {
+                        cond = cond.add(col.lt(value));
+                    }
+                    cond
+                }
+                FilterOperator::LessThanOrEqual => {
+                    let mut cond = Condition::all();
+                    for value in values {
+                        cond = cond.add(col.lte(value));
+                    }
+                    cond
+                }
+                FilterOperator::GreaterThan => {
+                    let mut cond = Condition::all();
+                    for value in values {
+                        cond = cond.add(col.gt(value));
+                    }
+                    cond
+                }
+                FilterOperator::GreaterThanOrEqual => {
+                    let mut cond = Condition::all();
+                    for value in values {
+                        cond = cond.add(col.gte(value));
+                    }
+                    cond
+                }
+            };
             Ok(select.filter(cond))
         }
         FilterMode::Custom(handler) => {
@@ -119,6 +241,38 @@ where
             Ok(select)
         }
     }
+}
+
+/// Escapes the LIKE metacharacters of a pattern: the escape char itself, `%` and `_`.
+///
+/// The pattern is bound as a value, so the escaping only protects the wildcards, not the SQL.
+fn escape_like_pattern(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Builds `LOWER(column) LIKE LOWER(?) ESCAPE '\\'`.
+///
+/// The pattern is bound as a value, so only the wildcards need escaping.
+fn like_condition<C: ColumnTrait>(column: C, pattern: String) -> SimpleExpr {
+    let value = SimpleExpr::Value(Value::String(Some(Box::new(pattern))));
+    SimpleExpr::Binary(
+        Box::new(SimpleExpr::FunctionCall(Func::lower(Expr::col(
+            column.as_column_ref(),
+        )))),
+        BinOper::Like,
+        Box::new(SimpleExpr::Binary(
+            Box::new(SimpleExpr::FunctionCall(Func::lower(value))),
+            BinOper::Escape,
+            Box::new(SimpleExpr::Constant('\\'.into())),
+        )),
+    )
 }
 
 fn apply_sort<M>(
@@ -264,7 +418,7 @@ mod tests {
     use crate::builder::{FilterHandler, QueryBuilder};
     use crate::plan::ResolvedPagination;
     use crate::query_params::RawQueryParams;
-    use sea_orm::{DatabaseBackend, QueryTrait, entity::prelude::*};
+    use sea_orm::{DatabaseBackend, QuerySelect, QueryTrait, entity::prelude::*};
 
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "posts")]
@@ -320,8 +474,129 @@ mod tests {
         let q = apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap();
         let s = sql(q);
         assert!(s.contains("\"status\" = 'active'"));
-        assert!(s.contains("\"name\" LIKE '%jo%'"));
+        assert!(
+            s.contains(r#"LOWER("posts"."name") LIKE LOWER('%jo%')"#),
+            "sql: {s}"
+        );
         assert!(s.contains("ORDER BY \"posts\".\"id\" DESC"));
+    }
+
+    // #24
+    #[test]
+    fn partial_filter_lowers_both_sides_and_escapes_wildcards() {
+        let raw = RawQueryParams::parse("filter[name]=Jo%hn").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_partial_filter("name")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(
+            s.contains(r#"LOWER("posts"."name") LIKE LOWER("#),
+            "sql: {s}"
+        );
+        assert!(s.contains(r"ESCAPE E'\\'"), "sql: {s}");
+        assert!(s.contains(r"%Jo\\%hn%"), "sql: {s}");
+    }
+
+    // #27
+    #[test]
+    fn begins_with_filter_anchors_the_pattern_at_the_start() {
+        let raw = RawQueryParams::parse("filter[name]=jo").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_begins_with_filter("name")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains(r"'jo%'"), "sql: {s}");
+        assert!(!s.contains(r"'%jo%'"), "sql: {s}");
+    }
+
+    #[test]
+    fn ends_with_filter_anchors_the_pattern_at_the_end() {
+        let raw = RawQueryParams::parse("filter[name]=hn").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_ends_with_filter("name")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains(r"'%hn'"), "sql: {s}");
+        assert!(!s.contains(r"'hn%'"), "sql: {s}");
+    }
+
+    // #25
+    #[test]
+    fn comparison_operators_render_their_sql_symbol() {
+        let cases = [
+            (FilterOperator::Equal, r#""posts"."id" = '1'"#),
+            (FilterOperator::NotEqual, r#""posts"."id" <> '1'"#),
+            (FilterOperator::LessThan, r#""posts"."id" < '1'"#),
+            (FilterOperator::LessThanOrEqual, r#""posts"."id" <= '1'"#),
+            (FilterOperator::GreaterThan, r#""posts"."id" > '1'"#),
+            (FilterOperator::GreaterThanOrEqual, r#""posts"."id" >= '1'"#),
+        ];
+        for (operator, expected) in cases {
+            let raw = RawQueryParams::parse("filter[id]=1").unwrap();
+            let plan = QueryBuilder::<Select<Entity>>::new()
+                .allow_filter_with_operator("id", operator)
+                .resolve(&raw)
+                .unwrap();
+
+            let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+            assert!(s.contains(expected), "operator {operator:?} sql: {s}");
+        }
+    }
+
+    #[test]
+    fn not_equal_with_several_values_becomes_not_in() {
+        let raw = RawQueryParams::parse("filter[id]=1,2").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter_with_operator("id", FilterOperator::NotEqual)
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains(r#""posts"."id" NOT IN ('1', '2')"#), "sql: {s}");
+    }
+
+    // #26
+    struct Relations;
+
+    impl RelationMap for Relations {
+        fn count_subquery(&self, relation: &str) -> Option<SelectStatement> {
+            match relation {
+                "comments" => Some(
+                    Entity::find()
+                        .select_only()
+                        .column_as(Expr::col(Column::Id.as_column_ref()).count(), "count")
+                        .into_query(),
+                ),
+                _ => None,
+            }
+        }
+
+        fn exists_subquery(&self, relation: &str) -> Option<SelectStatement> {
+            match relation {
+                "comments" => Some(Entity::find().select_only().column(Column::Id).into_query()),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn count_and_exists_includes_are_projected_with_the_laravel_aliases() {
+        let raw = RawQueryParams::parse("include=commentsCount,commentsExists").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_count_include("comments")
+            .allow_exists_include("comments")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_includes(Entity::find(), &plan, &Relations).unwrap());
+        assert!(s.contains(r#""comments_count""#), "sql: {s}");
+        assert!(s.contains(r#""comments_exists""#), "sql: {s}");
     }
 
     #[test]
