@@ -10,8 +10,9 @@ use sea_orm::{
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
-    MAX_PAGINATION_VALUE, ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode, FilterOperator,
+    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode, ResolvedQueryPlan,
+    SortDirection,
 };
 
 /// Resolves an allowlisted filter/sort/field name to a SeaORM column.
@@ -36,12 +37,42 @@ where
     M: ColumnMap,
 {
     for filter in &plan.filters {
+        if filter.relation.is_some() {
+            // Relation-scoped filters are applied by apply_relation_filters.
+            continue;
+        }
         select = apply_filter(select, filter, map)?;
+    }
+    for group in &plan.groups {
+        select = apply_group(select, group, map)?;
     }
     for sort in &plan.sorts {
         select = apply_sort(select, sort, map)?;
     }
     Ok(select)
+}
+
+/// Applies a filter group as a single condition.
+///
+/// The members of an OR group are combined with `OR` and the members of an AND group with
+/// `AND`; the groups themselves are combined with `AND`.
+fn apply_group<M>(
+    select: Select<M::Entity>,
+    group: &AppliedFilterGroup<Select<M::Entity>>,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    let mut condition = match group.conjunction {
+        FilterConjunction::And => Condition::all(),
+        FilterConjunction::Or => Condition::any(),
+    };
+    for member in &group.members {
+        let expr = filter_expression(&member.field, &member.mode, &group.values, map)?;
+        condition = condition.add(expr);
+    }
+    Ok(select.filter(condition))
 }
 
 /// Applies validated filters, sorts and root fields (`fields=id,name`) to a SeaORM `Select`.
@@ -137,6 +168,108 @@ where
     Ok(select)
 }
 
+/// Maps an allowlisted relation-scoped filter to the related entity's subquery.
+///
+/// The application owns the relation: it resolves the related entity, the column and the
+/// correlation with the root row. The crate decides that the filter is a relation scope and
+/// that the request name never becomes an identifier.
+pub trait RelationFilterMap {
+    /// The subquery that selects the related rows of `relation` that match the filter, already
+    /// correlated with the root row.
+    ///
+    /// `relation` is the dotted relation path (`posts`), `column` the name of the column of the
+    /// related entity and `values` the values the client sent.
+    fn relation_filter_subquery(
+        &self,
+        relation: &str,
+        column: &str,
+        mode: RelationFilterMode,
+        values: &[String],
+    ) -> Option<SelectStatement>;
+}
+
+/// Applies the relation-scoped filters of the plan as correlated `EXISTS` conditions.
+///
+/// A filter whose name carries a relation path, such as `filter[posts.title]`, keeps the root
+/// rows that have a related row matching the values. The root filters of the plan are not
+/// touched: they are applied by [`apply_filters_and_sorts`].
+pub fn apply_relation_filters<E, M>(
+    mut select: Select<E>,
+    plan: &ResolvedQueryPlan<Select<E>>,
+    map: &M,
+) -> Result<Select<E>, QueryBuilderError>
+where
+    E: EntityTrait,
+    M: RelationFilterMap,
+{
+    for filter in &plan.filters {
+        let Some(relation) = &filter.relation else {
+            continue;
+        };
+        let relation_path = relation.join(".");
+        let mode = filter.relation_mode()?;
+        let subquery = map
+            .relation_filter_subquery(&relation_path, filter.column(), mode, &filter.values)
+            .ok_or_else(|| {
+                QueryBuilderError::MalformedQuery(format!(
+                    "no SeaORM relation filter mapping for `{relation_path}`"
+                ))
+            })?;
+        select = select.filter(Expr::exists(subquery));
+    }
+    Ok(select)
+}
+
+/// The fields selected for a relation of the plan.
+///
+/// The relation must be included in the plan and must have selected fields: the fields of a
+/// relation that is not loaded would be ignored silently.
+pub fn relation_fields<'a, E>(
+    plan: &'a ResolvedQueryPlan<Select<E>>,
+    relation: &str,
+) -> Result<&'a [String], QueryBuilderError>
+where
+    E: EntityTrait,
+{
+    let included = plan.includes.iter().any(|path| {
+        path.segments()
+            .first()
+            .is_some_and(|segment| segment == relation)
+    });
+    if !included {
+        return Err(QueryBuilderError::MalformedQuery(format!(
+            "the relation `{relation}` has selected fields but it is not included"
+        )));
+    }
+    plan.fields_for_resource(relation)
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            QueryBuilderError::MalformedQuery(format!(
+                "the relation `{relation}` has no selected fields"
+            ))
+        })
+}
+
+/// Builds the select that loads a relation with only the columns the client selected.
+///
+/// The result is a `Select`, which SeaORM's `LoaderTrait` accepts as the statement of the
+/// relation: the relation is loaded with the projected columns.
+pub fn relation_select<Related, M>(
+    select: Select<Related>,
+    fields: &[String],
+    map: &M,
+) -> Result<Select<Related>, QueryBuilderError>
+where
+    Related: EntityTrait,
+    M: ColumnMap<Entity = Related>,
+{
+    let mut select = select.select_only();
+    for field in fields {
+        select = select.column(mapped_column::<M>(map, field, "relation field selection")?);
+    }
+    Ok(select)
+}
+
 /// Clamps a limit/offset to the range every SQL engine accepts.
 ///
 /// Plans built through the builder are already bounded by
@@ -155,46 +288,68 @@ fn apply_filter<M>(
 where
     M: ColumnMap,
 {
-    match &filter.mode {
+    if let FilterMode::Custom(handler) = &filter.mode {
+        // Handler.validate() ran during resolve; apply() mutates. If apply() fails, discard select.
+        handler.apply(&mut select, &filter.field, &filter.values)?;
+        return Ok(select);
+    }
+    let expr = filter_expression(&filter.field, &filter.mode, &filter.values, map)?;
+    Ok(select.filter(expr))
+}
+
+/// Builds the condition of one filter.
+///
+/// The condition is built from an allowlisted column: the name never becomes part of an
+/// identifier, it is resolved through the [`ColumnMap`].
+fn filter_expression<M>(
+    field: &str,
+    mode: &FilterMode<Select<M::Entity>>,
+    values: &[String],
+    map: &M,
+) -> Result<Condition, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    match mode {
         FilterMode::Exact => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
-            let values: Vec<Value> = filter.values.iter().cloned().map(Value::from).collect();
+            let col = mapped_column::<M>(map, field, "filter")?;
+            let values: Vec<Value> = values.iter().cloned().map(Value::from).collect();
             let expr = match values.as_slice() {
                 [one] => col.eq(one.clone()),
                 _ => col.is_in(values),
             };
-            Ok(select.filter(expr))
+            Ok(Condition::any().add(expr))
         }
         FilterMode::Partial => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let col = mapped_column::<M>(map, field, "filter")?;
             let mut cond = Condition::any();
-            for value in &filter.values {
+            for value in values {
                 let pattern = format!("%{}%", escape_like_pattern(value));
                 cond = cond.add(like_condition(col, pattern));
             }
-            Ok(select.filter(cond))
+            Ok(cond)
         }
         FilterMode::BeginsWith => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let col = mapped_column::<M>(map, field, "filter")?;
             let mut cond = Condition::any();
-            for value in &filter.values {
+            for value in values {
                 let pattern = format!("{}%", escape_like_pattern(value));
                 cond = cond.add(like_condition(col, pattern));
             }
-            Ok(select.filter(cond))
+            Ok(cond)
         }
         FilterMode::EndsWith => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let col = mapped_column::<M>(map, field, "filter")?;
             let mut cond = Condition::any();
-            for value in &filter.values {
+            for value in values {
                 let pattern = format!("%{}", escape_like_pattern(value));
                 cond = cond.add(like_condition(col, pattern));
             }
-            Ok(select.filter(cond))
+            Ok(cond)
         }
         FilterMode::Operator { operator } => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
-            let values: Vec<Value> = filter.values.iter().cloned().map(Value::from).collect();
+            let col = mapped_column::<M>(map, field, "filter")?;
+            let values: Vec<Value> = values.iter().cloned().map(Value::from).collect();
             let cond = match operator {
                 FilterOperator::Equal => match values.as_slice() {
                     [one] => Condition::any().add(col.eq(one.clone())),
@@ -233,13 +388,11 @@ where
                     cond
                 }
             };
-            Ok(select.filter(cond))
+            Ok(cond)
         }
-        FilterMode::Custom(handler) => {
-            // Handler.validate() ran during resolve; apply() mutates. If apply() fails, discard select.
-            handler.apply(&mut select, &filter.field, &filter.values)?;
-            Ok(select)
-        }
+        FilterMode::Custom(_) => Err(QueryBuilderError::MalformedQuery(format!(
+            "filter `{field}` uses a custom handler and cannot take part in a filter group"
+        ))),
     }
 }
 
@@ -415,7 +568,7 @@ mod tests {
     )]
 
     use super::*;
-    use crate::builder::{FilterHandler, QueryBuilder};
+    use crate::builder::{FilterGroup, FilterHandler, QueryBuilder};
     use crate::plan::ResolvedPagination;
     use crate::query_params::RawQueryParams;
     use sea_orm::{DatabaseBackend, QuerySelect, QueryTrait, entity::prelude::*};
@@ -599,6 +752,188 @@ mod tests {
         assert!(s.contains(r#""comments_exists""#), "sql: {s}");
     }
 
+    // #38
+    #[test]
+    fn an_or_group_becomes_a_parenthesised_any() {
+        let raw = RawQueryParams::parse("filter[q]=John").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_partial_filter("name")
+            .allow_partial_filter("status")
+            .allow_filter_group("q", FilterGroup::or(["name", "status"]))
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(
+            s.contains(r#"LOWER("posts"."name") LIKE LOWER('%John%')"#),
+            "sql: {s}"
+        );
+        assert!(
+            s.contains(r#"LOWER("posts"."status") LIKE LOWER('%John%')"#),
+            "sql: {s}"
+        );
+        assert!(s.contains(" OR "), "sql: {s}");
+    }
+
+    #[test]
+    fn an_and_group_becomes_a_parenthesised_all() {
+        let raw = RawQueryParams::parse("filter[q]=John").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_partial_filter("name")
+            .allow_partial_filter("status")
+            .allow_filter_group("q", FilterGroup::and(["name", "status"]))
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains(" AND "), "sql: {s}");
+        assert!(!s.contains(" OR "), "sql: {s}");
+    }
+
+    #[test]
+    fn two_groups_are_combined_with_and() {
+        let raw = RawQueryParams::parse("filter[q]=John&filter[r]=Doe").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("status")
+            .allow_filter("name")
+            .allow_filter_group("q", FilterGroup::or(["status"]))
+            .allow_filter_group("r", FilterGroup::or(["name"]))
+            .resolve(&raw)
+            .unwrap();
+        assert_eq!(plan.groups.len(), 2);
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("John"), "sql: {s}");
+        assert!(s.contains("Doe"), "sql: {s}");
+        assert!(s.contains(" AND "), "sql: {s}");
+    }
+
+    // #35
+    struct RelationFilters;
+
+    impl RelationFilterMap for RelationFilters {
+        fn relation_filter_subquery(
+            &self,
+            relation: &str,
+            column: &str,
+            mode: RelationFilterMode,
+            values: &[String],
+        ) -> Option<SelectStatement> {
+            if relation != "posts" || column != "name" {
+                return None;
+            }
+            let _ = (mode, values);
+            Some(
+                Entity::find()
+                    .select_only()
+                    .column(Column::Name)
+                    .into_query(),
+            )
+        }
+    }
+
+    struct EmptyRelationFilters;
+
+    impl RelationFilterMap for EmptyRelationFilters {
+        fn relation_filter_subquery(
+            &self,
+            _relation: &str,
+            _column: &str,
+            _mode: RelationFilterMode,
+            _values: &[String],
+        ) -> Option<SelectStatement> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_relation_filter_becomes_a_correlated_exists() {
+        let raw = RawQueryParams::parse("filter[posts.name]=x").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("posts.name")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_relation_filters(Entity::find(), &plan, &RelationFilters).unwrap());
+        assert!(s.contains("EXISTS"), "sql: {s}");
+        assert!(!s.contains("posts.name"), "sql: {s}");
+    }
+
+    #[test]
+    fn a_relation_filter_without_a_mapping_is_rejected() {
+        let raw = RawQueryParams::parse("filter[posts.name]=x").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("posts.name")
+            .resolve(&raw)
+            .unwrap();
+
+        let err = apply_relation_filters(Entity::find(), &plan, &EmptyRelationFilters)
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn the_root_filters_ignore_the_relation_scoped_filters() {
+        let raw = RawQueryParams::parse("filter[posts.name]=x&filter[status]=active").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("posts.name")
+            .allow_filter("status")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
+        assert!(!s.contains("EXISTS"), "sql: {s}");
+    }
+
+    // #39
+    #[test]
+    fn the_fields_of_a_relation_are_projected_in_its_select() {
+        let raw = RawQueryParams::parse("include=comments&fields[comments]=id,name").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_include("comments")
+            .allow_fields("comments", ["id", "name"])
+            .resolve(&raw)
+            .unwrap();
+
+        let fields = relation_fields(&plan, "comments").unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0], "id");
+        assert_eq!(fields[1], "name");
+
+        // The select is the statement the application loads the relation with.
+        let s = sql(relation_select(Entity::find(), fields, &Map).unwrap());
+        assert!(
+            s.contains(r#"SELECT "posts"."id", "posts"."name""#),
+            "sql: {s}"
+        );
+    }
+
+    #[test]
+    fn the_fields_of_a_relation_that_is_not_included_are_rejected() {
+        let raw = RawQueryParams::parse("fields[comments]=id").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_fields("comments", ["id"])
+            .resolve(&raw)
+            .unwrap();
+
+        let err = relation_fields(&plan, "comments").err().unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_relation_without_selected_fields_is_rejected() {
+        let raw = RawQueryParams::parse("include=comments").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_include("comments")
+            .resolve(&raw)
+            .unwrap();
+
+        let err = relation_fields(&plan, "comments").err().unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
     #[test]
     fn applies_in_for_multiple_exact_values() {
         let raw = RawQueryParams::parse("filter[status]=active,pending").unwrap();
@@ -718,6 +1053,7 @@ mod tests {
     fn apply_pagination_clamps_values_beyond_the_representable_range() {
         let plan = ResolvedQueryPlan {
             filters: Vec::new(),
+            groups: Vec::new(),
             sorts: Vec::new(),
             includes: Vec::new(),
             fields: std::collections::BTreeMap::new(),

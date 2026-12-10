@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
-    MAX_PAGINATION_VALUE, ResolvedPagination, ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterGroupMember,
+    FilterMode, FilterOperator, IncludeKind, IncludePath, MAX_PAGINATION_VALUE, ResolvedPagination,
+    ResolvedQueryPlan, SortDirection,
 };
 use crate::query_params::RawQueryParams;
 
@@ -43,6 +44,10 @@ struct AllowedFilter<Ctx> {
     mode: FilterMode<Ctx>,
     default: Option<String>,
     ignored: Vec<String>,
+    /// The delimiter that splits the values of this filter; `None` uses the global one.
+    delimiter: Option<char>,
+    /// Whether the request must contain this filter.
+    required: bool,
 }
 
 impl<Ctx> AllowedFilter<Ctx> {
@@ -51,13 +56,77 @@ impl<Ctx> AllowedFilter<Ctx> {
             mode,
             default: None,
             ignored: Vec::new(),
+            delimiter: None,
+            required: false,
         }
     }
+}
+
+/// A group of allowed filters that the client addresses with one parameter.
+///
+/// The members are filters that are allowed on their own: the group only decides how they are
+/// combined when the client sends the group name. The members keep the mode they were registered
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterGroup {
+    conjunction: FilterConjunction,
+    members: Vec<String>,
+}
+
+impl FilterGroup {
+    /// A group whose members are combined with OR: `(a OR b)`.
+    pub fn or<I, S>(members: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::with_conjunction(FilterConjunction::Or, members)
+    }
+
+    /// A group whose members are combined with AND: `(a AND b)`.
+    pub fn and<I, S>(members: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::with_conjunction(FilterConjunction::And, members)
+    }
+
+    fn with_conjunction<I, S>(conjunction: FilterConjunction, members: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            conjunction,
+            members: members.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// How the members are combined.
+    pub fn conjunction(&self) -> FilterConjunction {
+        self.conjunction
+    }
+
+    /// The names of the members.
+    pub fn members(&self) -> &[String] {
+        &self.members
+    }
+}
+
+/// The filters and the filter groups that a request resolves to.
+type ResolvedFilters<Ctx> = (Vec<AppliedFilter<Ctx>>, Vec<AppliedFilterGroup<Ctx>>);
+
+/// A group registered in the allowlist.
+struct AllowedFilterGroup {
+    conjunction: FilterConjunction,
+    members: Vec<String>,
 }
 
 /// Validates [`RawQueryParams`] against allowlists and produces a [`ResolvedQueryPlan`].
 pub struct QueryBuilder<Ctx> {
     allowed_filters: BTreeMap<String, AllowedFilter<Ctx>>,
+    allowed_groups: BTreeMap<String, AllowedFilterGroup>,
     allowed_sorts: BTreeMap<String, AllowedSort<Ctx>>,
     allowed_includes: BTreeMap<Vec<String>, BTreeSet<IncludeKind>>,
     allowed_fields: BTreeMap<Option<String>, BTreeSet<String>>,
@@ -65,6 +134,8 @@ pub struct QueryBuilder<Ctx> {
     pagination_enabled: bool,
     default_page_size: Option<usize>,
     max_page_size: Option<usize>,
+    /// The delimiter that splits the values of the filters; `None` disables the splitting.
+    value_delimiter: Option<char>,
 }
 
 impl<Ctx> Default for QueryBuilder<Ctx> {
@@ -78,6 +149,7 @@ impl<Ctx> QueryBuilder<Ctx> {
     pub fn new() -> Self {
         Self {
             allowed_filters: BTreeMap::new(),
+            allowed_groups: BTreeMap::new(),
             allowed_sorts: BTreeMap::new(),
             allowed_includes: BTreeMap::new(),
             allowed_fields: BTreeMap::new(),
@@ -85,36 +157,31 @@ impl<Ctx> QueryBuilder<Ctx> {
             pagination_enabled: false,
             default_page_size: None,
             max_page_size: None,
+            value_delimiter: Some(','),
         }
     }
 
     /// Allows an exact-match filter.
     pub fn allow_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters
-            .insert(name.into(), AllowedFilter::with_mode(FilterMode::Exact));
+        self.set_mode(name.into(), FilterMode::Exact);
         self
     }
 
     /// Allows a partial-match filter. The integration builds the matching pattern.
     pub fn allow_partial_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters
-            .insert(name.into(), AllowedFilter::with_mode(FilterMode::Partial));
+        self.set_mode(name.into(), FilterMode::Partial);
         self
     }
 
     /// Allows a filter whose values must match the beginning of the column.
     pub fn allow_begins_with_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters.insert(
-            name.into(),
-            AllowedFilter::with_mode(FilterMode::BeginsWith),
-        );
+        self.set_mode(name.into(), FilterMode::BeginsWith);
         self
     }
 
     /// Allows a filter whose values must match the end of the column.
     pub fn allow_ends_with_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters
-            .insert(name.into(), AllowedFilter::with_mode(FilterMode::EndsWith));
+        self.set_mode(name.into(), FilterMode::EndsWith);
         self
     }
 
@@ -128,10 +195,7 @@ impl<Ctx> QueryBuilder<Ctx> {
         name: impl Into<String>,
         operator: FilterOperator,
     ) -> Self {
-        self.allowed_filters.insert(
-            name.into(),
-            AllowedFilter::with_mode(FilterMode::Operator { operator }),
-        );
+        self.set_mode(name.into(), FilterMode::Operator { operator });
         self
     }
 
@@ -141,11 +205,17 @@ impl<Ctx> QueryBuilder<Ctx> {
         name: impl Into<String>,
         handler: impl FilterHandler<Ctx> + 'static,
     ) -> Self {
-        self.allowed_filters.insert(
-            name.into(),
-            AllowedFilter::with_mode(FilterMode::Custom(Arc::new(handler))),
-        );
+        self.set_mode(name.into(), FilterMode::Custom(Arc::new(handler)));
         self
+    }
+
+    /// Sets the mode of a filter, keeping its default, ignored values and delimiter.
+    fn set_mode(&mut self, name: String, mode: FilterMode<Ctx>) {
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.mode = mode;
     }
 
     /// Applies a value when the filter is absent from the request.
@@ -186,6 +256,71 @@ impl<Ctx> QueryBuilder<Ctx> {
             .entry(name)
             .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
         entry.ignored.extend(ignored);
+        self
+    }
+
+    /// Sets the delimiter that splits the values of the filters.
+    ///
+    /// The default delimiter is `,`. A delimiter of `None` disables the splitting: the value the
+    /// client sent is used as it is. One filter can override the global delimiter with
+    /// [`Self::allow_filter_with_delimiter`].
+    ///
+    /// The delimiter only applies to the filter values; the sorts, the includes and the fields are
+    /// always separated by commas.
+    pub fn value_delimiter(mut self, delimiter: Option<char>) -> Self {
+        self.value_delimiter = delimiter;
+        self
+    }
+
+    /// Sets the delimiter that splits the values of one filter.
+    ///
+    /// The delimiter overrides the global one for this filter only. Registering the filter with a
+    /// delimiter is enough to allow it: the filter behaves like an exact filter until another mode
+    /// is registered.
+    pub fn allow_filter_with_delimiter(mut self, name: impl Into<String>, delimiter: char) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.delimiter = Some(delimiter);
+        self
+    }
+
+    /// Allows a filter that the request must contain.
+    ///
+    /// The resolution fails with [`QueryBuilderError::MissingRequiredFilter`] when the parameter
+    /// is absent from the request. A default value does not replace the requirement: the client
+    /// must send the parameter.
+    ///
+    /// This is an own extension, not parity with spatie/laravel-query-builder: Spatie 7.3.10 has
+    /// no `required()` filter.
+    pub fn allow_required_filter(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.required = true;
+        self
+    }
+
+    /// Allows a group of filters that the client addresses with one parameter.
+    ///
+    /// The client sends the group as `filter[name]=value`; every member is compared with those
+    /// values and the members are combined with the group's conjunction. The members must be
+    /// allowed filters of their own: the group uses the mode each member was registered with.
+    ///
+    /// The default, the ignored values and the required flag of the members apply to the filters
+    /// used on their own, not to the group.
+    pub fn allow_filter_group(mut self, name: impl Into<String>, group: FilterGroup) -> Self {
+        self.allowed_groups.insert(
+            name.into(),
+            AllowedFilterGroup {
+                conjunction: group.conjunction,
+                members: group.members,
+            },
+        );
         self
     }
 
@@ -305,13 +440,14 @@ impl<Ctx> QueryBuilder<Ctx> {
         &self,
         params: &RawQueryParams,
     ) -> Result<ResolvedQueryPlan<Ctx>, QueryBuilderError> {
-        let filters = self.resolve_filters(params)?;
+        let (filters, groups) = self.resolve_filters(params)?;
         let sorts = self.resolve_sorts(params)?;
         let includes = self.resolve_includes(params)?;
         let fields = self.resolve_fields(params)?;
         let pagination = self.resolve_pagination(params)?;
         Ok(ResolvedQueryPlan {
             filters,
+            groups,
             sorts,
             includes,
             fields,
@@ -365,26 +501,45 @@ impl<Ctx> QueryBuilder<Ctx> {
     fn resolve_filters(
         &self,
         params: &RawQueryParams,
-    ) -> Result<Vec<AppliedFilter<Ctx>>, QueryBuilderError> {
-        let mut resolved: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    ) -> Result<ResolvedFilters<Ctx>, QueryBuilderError> {
+        let mut resolved: BTreeMap<String, (Option<Vec<String>>, Vec<String>)> = BTreeMap::new();
+        let mut groups: Vec<AppliedFilterGroup<Ctx>> = Vec::new();
 
         for (name, values) in &params.filters {
+            if let Some(group) = self.allowed_groups.get(name) {
+                groups.push(self.resolve_group(name, group, values)?);
+                continue;
+            }
             let allowed = self
                 .allowed_filters
                 .get(name)
                 .ok_or_else(|| QueryBuilderError::DisallowedFilter(name.clone()))?;
-            let effective: Vec<String> = values
-                .iter()
-                .filter(|value| !allowed.ignored.iter().any(|ignored| ignored == *value))
-                .cloned()
-                .collect();
+            // The per-filter delimiter wins over the global one (#36).
+            let delimiter = allowed.delimiter.or(self.value_delimiter);
+            let mut effective: Vec<String> = Vec::new();
+            for raw in values {
+                effective.extend(split_values(raw, delimiter, name)?);
+            }
+            effective.retain(|value| !allowed.ignored.iter().any(|ignored| ignored == value));
             if effective.is_empty() {
                 continue;
             }
             if let FilterMode::Custom(handler) = &allowed.mode {
                 handler.validate(name, &effective)?;
             }
-            resolved.insert(name.clone(), effective);
+            let relation = filter_relation(name);
+            if relation.is_some() && matches!(allowed.mode, FilterMode::Custom(_)) {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{name}` uses a custom handler and cannot be scoped to a relation"
+                )));
+            }
+            resolved.insert(name.clone(), (relation, effective));
+        }
+
+        for (name, allowed) in &self.allowed_filters {
+            if allowed.required && !params.filters.contains_key(name) {
+                return Err(QueryBuilderError::MissingRequiredFilter(name.clone()));
+            }
         }
 
         for (name, allowed) in &self.allowed_filters {
@@ -397,11 +552,11 @@ impl<Ctx> QueryBuilder<Ctx> {
             if let FilterMode::Custom(handler) = &allowed.mode {
                 handler.validate(name, std::slice::from_ref(default))?;
             }
-            resolved.insert(name.clone(), vec![default.clone()]);
+            resolved.insert(name.clone(), (filter_relation(name), vec![default.clone()]));
         }
 
         let mut out = Vec::with_capacity(resolved.len());
-        for (field, values) in resolved {
+        for (field, (relation, values)) in resolved {
             let mode = self
                 .allowed_filters
                 .get(&field)
@@ -409,11 +564,58 @@ impl<Ctx> QueryBuilder<Ctx> {
                 .unwrap_or(FilterMode::Exact);
             out.push(AppliedFilter {
                 field,
+                relation,
                 mode,
                 values,
             });
         }
-        Ok(out)
+        Ok((out, groups))
+    }
+
+    /// Resolves a filter group the client sent as `filter[name]=value`.
+    ///
+    /// The members must be allowed filters of their own: a member that is not allowed is a
+    /// `DisallowedFilter`. A member with a custom handler cannot take part in a group, because a
+    /// custom handler mutates the query instead of building a condition.
+    fn resolve_group(
+        &self,
+        name: &str,
+        group: &AllowedFilterGroup,
+        raw_values: &[String],
+    ) -> Result<AppliedFilterGroup<Ctx>, QueryBuilderError> {
+        let mut values: Vec<String> = Vec::new();
+        for raw in raw_values {
+            values.extend(split_values(raw, self.value_delimiter, name)?);
+        }
+
+        let mut members = Vec::with_capacity(group.members.len());
+        for member in &group.members {
+            let allowed = self
+                .allowed_filters
+                .get(member)
+                .ok_or_else(|| QueryBuilderError::DisallowedFilter(member.clone()))?;
+            if filter_relation(member).is_some() {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter group `{name}` cannot use the relation filter `{member}`"
+                )));
+            }
+            if matches!(allowed.mode, FilterMode::Custom(_)) {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter group `{name}` cannot use the custom filter `{member}`"
+                )));
+            }
+            members.push(FilterGroupMember {
+                field: member.clone(),
+                mode: allowed.mode.clone(),
+            });
+        }
+
+        Ok(AppliedFilterGroup {
+            name: name.to_owned(),
+            conjunction: group.conjunction,
+            values,
+            members,
+        })
     }
 
     fn resolve_sorts(
@@ -640,6 +842,45 @@ fn parse_sort(raw: &str) -> (SortDirection, &str) {
     }
 }
 
+/// The relation a filter name is scoped to.
+///
+/// `status` is a column of the root resource; `posts.title` is the `title` column of the
+/// `posts` relation, and `posts.comments.title` the `title` column of the `comments` relation of
+/// `posts`.
+fn filter_relation(name: &str) -> Option<Vec<String>> {
+    let (relation, column) = name.rsplit_once('.')?;
+    if relation.is_empty() || column.is_empty() {
+        return None;
+    }
+    Some(relation.split('.').map(str::to_owned).collect())
+}
+
+/// Splits the raw value of a filter with its delimiter.
+///
+/// A delimiter of `None` keeps the value as it is. The tokens are trimmed and the empty ones are
+/// discarded; a value that leaves nothing behind is malformed.
+fn split_values(
+    raw: &str,
+    delimiter: Option<char>,
+    name: &str,
+) -> Result<Vec<String>, QueryBuilderError> {
+    let Some(delimiter) = delimiter else {
+        return Ok(vec![raw.to_owned()]);
+    };
+    let tokens: Vec<String> = raw
+        .split(delimiter)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        return Err(QueryBuilderError::MalformedQuery(format!(
+            "`{name}` must not be empty"
+        )));
+    }
+    Ok(tokens)
+}
+
 fn split_include_path(path: &str) -> Result<Vec<String>, ()> {
     if path.is_empty() {
         return Err(());
@@ -663,7 +904,10 @@ mod tests {
 
     use super::*;
     use crate::error::QueryBuilderError;
-    use crate::plan::{FilterMode, FilterOperator, IncludeKind, ResolvedPagination, SortDirection};
+    use crate::plan::{
+        FilterConjunction, FilterMode, FilterOperator, IncludeKind, RelationFilterMode,
+        ResolvedPagination, SortDirection,
+    };
     use crate::query_params::RawQueryParams;
 
     #[derive(Default)]
@@ -1416,5 +1660,368 @@ mod tests {
         let builder = QueryBuilder::<FakeQuery>::default();
         let err = builder.resolve_str("filter[age]=21").err().unwrap();
         assert_eq!(err, QueryBuilderError::DisallowedFilter("age".into()));
+    }
+
+    // #35
+    #[test]
+    fn a_dotted_filter_name_is_scoped_to_a_relation() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("posts.title")
+            .resolve(&params("filter[posts.title]=x"))
+            .unwrap();
+
+        let relation = plan.filters[0].relation.as_ref().unwrap();
+        assert_eq!(relation.len(), 1);
+        assert_eq!(relation[0], "posts");
+        assert_eq!(plan.filters[0].column(), "title");
+    }
+
+    #[test]
+    fn a_root_filter_has_no_relation() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[status]=x"))
+            .unwrap();
+
+        assert!(plan.filters[0].relation.is_none());
+        assert_eq!(plan.filters[0].column(), "status");
+    }
+
+    #[test]
+    fn an_unregistered_relation_filter_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[posts.title]=x"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::DisallowedFilter("posts.title".into())
+        );
+    }
+
+    #[test]
+    fn a_nested_relation_path_is_kept() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("posts.comments.title")
+            .resolve(&params("filter[posts.comments.title]=x"))
+            .unwrap();
+
+        let relation = plan.filters[0].relation.as_ref().unwrap();
+        assert_eq!(relation.len(), 2);
+        assert_eq!(relation[0], "posts");
+        assert_eq!(relation[1], "comments");
+        assert_eq!(plan.filters[0].column(), "title");
+    }
+
+    #[test]
+    fn a_custom_handler_cannot_be_scoped_to_a_relation() {
+        struct Custom;
+        impl FilterHandler<FakeQuery> for Custom {
+            fn apply(
+                &self,
+                _ctx: &mut FakeQuery,
+                _field: &str,
+                _values: &[String],
+            ) -> Result<(), QueryBuilderError> {
+                Ok(())
+            }
+        }
+
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_filter("posts.title", Custom)
+            .resolve(&params("filter[posts.title]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_relation_filter_cannot_be_a_group_member() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("posts.title")
+            .allow_filter_group("q", FilterGroup::or(["posts.title"]))
+            .resolve(&params("filter[q]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_relation_filter_keeps_its_mode() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("posts.title")
+            .resolve(&params("filter[posts.title]=x"))
+            .unwrap();
+
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+        assert_eq!(
+            plan.filters[0].relation_mode().unwrap(),
+            RelationFilterMode::Partial
+        );
+    }
+
+    // #38
+    #[test]
+    fn resolves_a_filter_group_with_its_members() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("first_name")
+            .allow_partial_filter("last_name")
+            .allow_filter_group("q", FilterGroup::or(["first_name", "last_name"]))
+            .resolve(&params("filter[q]=John"))
+            .unwrap();
+
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].name, "q");
+        assert_eq!(plan.groups[0].conjunction, FilterConjunction::Or);
+        assert_eq!(plan.groups[0].values, ["John"]);
+        assert_eq!(plan.groups[0].members.len(), 2);
+        assert_eq!(plan.groups[0].members[0].field, "first_name");
+        assert_eq!(plan.groups[0].members[1].field, "last_name");
+        assert!(matches!(
+            plan.groups[0].members[0].mode,
+            FilterMode::Partial
+        ));
+    }
+
+    #[test]
+    fn a_group_does_not_produce_a_plain_filter() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("first_name")
+            .allow_filter_group("q", FilterGroup::or(["first_name"]))
+            .resolve(&params("filter[q]=John"))
+            .unwrap();
+
+        assert!(plan.filters.is_empty());
+    }
+
+    #[test]
+    fn a_group_member_that_is_not_allowed_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_group("q", FilterGroup::or(["first_name"]))
+            .resolve(&params("filter[q]=John"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::DisallowedFilter("first_name".into())
+        );
+    }
+
+    #[test]
+    fn a_group_that_is_not_allowed_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[q]=John"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedFilter("q".into()));
+    }
+
+    #[test]
+    fn the_members_of_a_group_can_also_be_used_on_their_own() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("first_name")
+            .allow_filter_group("q", FilterGroup::or(["first_name"]))
+            .resolve(&params("filter[first_name]=John"))
+            .unwrap();
+
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].field, "first_name");
+        assert!(plan.groups.is_empty());
+    }
+
+    #[test]
+    fn an_and_group_keeps_its_conjunction() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .allow_filter("kind")
+            .allow_filter_group("q", FilterGroup::and(["status", "kind"]))
+            .resolve(&params("filter[q]=John"))
+            .unwrap();
+
+        assert_eq!(plan.groups[0].conjunction, FilterConjunction::And);
+    }
+
+    #[test]
+    fn a_group_with_a_custom_member_is_rejected() {
+        struct Custom;
+        impl FilterHandler<FakeQuery> for Custom {
+            fn apply(
+                &self,
+                _ctx: &mut FakeQuery,
+                _field: &str,
+                _values: &[String],
+            ) -> Result<(), QueryBuilderError> {
+                Ok(())
+            }
+        }
+
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_filter("name", Custom)
+            .allow_filter_group("q", FilterGroup::or(["name"]))
+            .resolve(&params("filter[q]=John"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn the_values_of_a_group_are_split_with_the_global_delimiter() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .allow_filter_group("q", FilterGroup::or(["status"]))
+            .value_delimiter(Some('|'))
+            .resolve(&params("filter[q]=a|b"))
+            .unwrap();
+
+        assert_eq!(plan.groups[0].values, ["a", "b"]);
+    }
+
+    // #40
+    #[test]
+    fn a_required_filter_that_is_absent_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_required_filter("tenant")
+            .resolve(&params(""))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::MissingRequiredFilter("tenant".into())
+        );
+    }
+
+    #[test]
+    fn a_required_filter_that_is_present_behaves_like_any_other_filter() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_required_filter("tenant")
+            .resolve(&params("filter[tenant]=acme"))
+            .unwrap();
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].field, "tenant");
+        assert_eq!(plan.filters[0].values, ["acme"]);
+    }
+
+    #[test]
+    fn a_required_filter_keeps_its_mode_when_it_is_registered_later() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_required_filter("name")
+            .allow_partial_filter("name")
+            .resolve(&params("filter[name]=acme"))
+            .unwrap();
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+    }
+
+    #[test]
+    fn a_required_filter_keeps_the_requirement_when_the_mode_is_registered_later() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("name")
+            .allow_required_filter("name")
+            .resolve(&params(""))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::MissingRequiredFilter("name".into()));
+    }
+
+    #[test]
+    fn a_filter_that_is_not_required_is_never_rejected_for_being_absent() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params(""))
+            .unwrap();
+        assert!(plan.filters.is_empty());
+    }
+
+    // #36
+    #[test]
+    fn splits_the_filter_values_with_the_default_delimiter() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[status]=active,pending"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["active", "pending"]);
+    }
+
+    #[test]
+    fn a_global_delimiter_replaces_the_comma() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("voltage")
+            .value_delimiter(Some('|'))
+            .resolve(&params("filter[voltage]=12,4V|4,7V"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["12,4V", "4,7V"]);
+    }
+
+    #[test]
+    fn a_per_filter_delimiter_overrides_the_global_one() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("voltage")
+            .allow_filter_with_delimiter("voltage", '|')
+            .value_delimiter(Some(';'))
+            .resolve(&params("filter[voltage]=12,4V|4,7V"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["12,4V", "4,7V"]);
+    }
+
+    #[test]
+    fn the_splitting_can_be_disabled() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("name")
+            .value_delimiter(None)
+            .resolve(&params("filter[name]=a,b"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["a,b"]);
+    }
+
+    #[test]
+    fn a_per_filter_delimiter_applies_when_the_splitting_is_disabled_globally() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("voltage")
+            .allow_filter_with_delimiter("voltage", '|')
+            .value_delimiter(None)
+            .resolve(&params("filter[voltage]=12,4V|4,7V"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["12,4V", "4,7V"]);
+    }
+
+    #[test]
+    fn a_value_that_splits_into_nothing_is_malformed() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[status]=,"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn the_ignored_values_still_apply_after_the_split() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .allow_filter_ignoring("status", ["all"])
+            .resolve(&params("filter[status]=active,all"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["active"]);
+    }
+
+    #[test]
+    fn a_delimiter_registers_the_filter_when_it_is_not_allowed_yet() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_delimiter("voltage", '|')
+            .resolve(&params("filter[voltage]=a|b"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["a", "b"]);
+    }
+
+    #[test]
+    fn the_per_filter_delimiter_survives_a_later_mode_registration() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_delimiter("name", '|')
+            .allow_partial_filter("name")
+            .resolve(&params("filter[name]=a|b"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["a", "b"]);
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
     }
 }

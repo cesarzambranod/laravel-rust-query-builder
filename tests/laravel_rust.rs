@@ -13,10 +13,11 @@ use laravel::http::Request;
 use laravel::model::{HasMany, Relation, model};
 use laravel_rust_query_builder::integrations::laravel_rust::{
     ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_pagination,
-    resolve_request,
+    apply_relation_filters, resolve_request,
 };
 use laravel_rust_query_builder::{
-    FilterOperator, QueryBuilder, QueryBuilderError, ResolvedPagination, ResolvedQueryPlan,
+    FilterGroup, FilterOperator, IncludePath, QueryBuilder, QueryBuilderError, RelationFilterMode,
+    ResolvedPagination, ResolvedQueryPlan,
 };
 
 #[model]
@@ -120,6 +121,62 @@ fn applies_filters_and_sorts_only_through_explicit_column_mapping() {
 }
 
 #[test]
+fn a_filter_group_is_applied_as_one_condition() {
+    let builder = QueryBuilder::<Builder<User>>::new()
+        .allow_filter("status")
+        .allow_filter("id")
+        .allow_filter_group("q", FilterGroup::or(["status", "id"]));
+    let plan = builder.resolve_str("filter[q]=John").unwrap();
+
+    assert_eq!(plan.groups.len(), 1);
+    assert_eq!(plan.groups[0].members.len(), 2);
+
+    let query = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap();
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("status"));
+    assert!(debug.contains("id"));
+    assert!(debug.contains("John"));
+}
+
+struct UserRelationFilters;
+
+impl RelationMap<User> for UserRelationFilters {
+    fn include(&self, query: Builder<User>, _path: &IncludePath) -> Option<Builder<User>> {
+        Some(query)
+    }
+
+    fn filter_relation(
+        &self,
+        query: Builder<User>,
+        relation: &str,
+        column: &str,
+        _mode: RelationFilterMode,
+        values: &[String],
+    ) -> Option<Builder<User>> {
+        if relation != "posts" || column != "status" {
+            return None;
+        }
+        let value = values.first().cloned().unwrap_or_default();
+        Some(query.filter(col(column).eq(value)))
+    }
+}
+
+#[test]
+fn a_relation_filter_is_applied_through_the_relation_map() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_filter("posts.status");
+    let plan = builder.resolve_str("filter[posts.status]=active").unwrap();
+
+    assert_eq!(plan.filters[0].relation.as_ref().unwrap()[0], "posts");
+
+    let query = apply_relation_filters(User::query(), &plan, &UserRelationFilters).unwrap();
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("status"));
+    assert!(debug.contains("active"));
+}
+
+#[test]
 fn an_allowed_column_without_a_mapping_is_rejected() {
     let builder = QueryBuilder::<Builder<User>>::new().allow_filter("unknown");
     let plan = builder.resolve_str("filter[unknown]=value").unwrap();
@@ -167,6 +224,7 @@ fn applies_pagination_limit_and_offset() {
 fn pagination_clamps_values_beyond_the_representable_range() {
     let plan = ResolvedQueryPlan {
         filters: Vec::new(),
+        groups: Vec::new(),
         sorts: Vec::new(),
         includes: Vec::new(),
         fields: std::collections::BTreeMap::new(),

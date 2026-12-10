@@ -59,6 +59,9 @@ pub enum QueryBuilderError {
         /// Why the value was rejected.
         reason: String,
     },
+    /// A filter that the request must contain, and it did not.
+    #[error("filter `{0}` is required")]
+    MissingRequiredFilter(String),
     /// A query string that could not be parsed.
     #[error("malformed query: {0}")]
     MalformedQuery(String),
@@ -158,6 +161,13 @@ mod tests {
             err.to_string(),
             "invalid value `0` for pagination `page[size]`: must be a positive integer"
         );
+    }
+
+    // #40
+    #[test]
+    fn missing_required_filter_names_the_filter() {
+        let err = QueryBuilderError::MissingRequiredFilter("tenant".into());
+        assert_eq!(err.to_string(), "filter `tenant` is required");
     }
 
     #[test]

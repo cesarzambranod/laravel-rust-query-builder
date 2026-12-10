@@ -7,11 +7,76 @@ use std::collections::BTreeMap;
 
 use crate::error::QueryBuilderError;
 
-/// The supported top-level parameter names.
-const FILTER_PREFIX: &str = "filter[";
-const FIELDS_PREFIX: &str = "fields[";
-const PAGE_PREFIX: &str = "page[";
-const KNOWN_PREFIXES: &[&str] = &["filter[", "sort[", "include[", "fields["];
+/// The names of the query parameters the parser recognises.
+///
+/// The names are configurable so an application can coexist with other query parameters, the
+/// same way spatie/laravel-query-builder reads them from `config/query-builder.php`. The
+/// bracket notation is derived from the name: the filter named `f` is read as `f[name]=value`.
+///
+/// ```
+/// use laravel_rust_query_builder::ParseOptions;
+///
+/// let options = ParseOptions::default().with_filter("f").with_sort("s");
+/// assert_eq!(options.filter, "f");
+/// assert_eq!(options.sort, "s");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// The name of the filter parameter; filters are read as `filter[name]=value`.
+    pub filter: String,
+    /// The name of the sort parameter; sorts are read as `sort=name,-id`.
+    pub sort: String,
+    /// The name of the include parameter; includes are read as `include=posts.comments`.
+    pub include: String,
+    /// The name of the fields parameter; fields are read as `fields[resource]=id,name`.
+    pub fields: String,
+    /// The name of the pagination parameter; the page is read as `page[number]=2`.
+    pub page: String,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            filter: "filter".to_string(),
+            sort: "sort".to_string(),
+            include: "include".to_string(),
+            fields: "fields".to_string(),
+            page: "page".to_string(),
+        }
+    }
+}
+
+impl ParseOptions {
+    /// Sets the name of the filter parameter.
+    pub fn with_filter(mut self, name: impl Into<String>) -> Self {
+        self.filter = name.into();
+        self
+    }
+
+    /// Sets the name of the sort parameter.
+    pub fn with_sort(mut self, name: impl Into<String>) -> Self {
+        self.sort = name.into();
+        self
+    }
+
+    /// Sets the name of the include parameter.
+    pub fn with_include(mut self, name: impl Into<String>) -> Self {
+        self.include = name.into();
+        self
+    }
+
+    /// Sets the name of the fields parameter.
+    pub fn with_fields(mut self, name: impl Into<String>) -> Self {
+        self.fields = name.into();
+        self
+    }
+
+    /// Sets the name of the pagination parameter.
+    pub fn with_page(mut self, name: impl Into<String>) -> Self {
+        self.page = name.into();
+        self
+    }
+}
 
 /// The requested page, before the builder applies defaults and limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,8 +90,10 @@ pub struct PageRequest {
 /// The raw, unvalidated contents of a query string.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RawQueryParams {
-    /// `filter[name]` values, in the order each name first appeared. `None` is the root filter
-    /// (rejected by validation, but represented so the builder can report it precisely).
+    /// `filter[name]` values, in the order each name first appeared, **not split**: the
+    /// delimiter that separates the values of a filter is configured in the builder, so the raw
+    /// value is kept until the filter is resolved (#36). `None` is the root filter (rejected by
+    /// validation, but represented so the builder can report it precisely).
     pub filters: BTreeMap<String, Vec<String>>,
     /// `sort` entries, in the order received.
     pub sorts: Vec<String>,
@@ -45,13 +112,22 @@ impl RawQueryParams {
     /// is decoded as UTF-8 bytes). Unknown top-level parameters are ignored. Malformed uses of the
     /// supported parameters return [`QueryBuilderError::MalformedQuery`].
     pub fn parse(input: &str) -> Result<Self, QueryBuilderError> {
+        Self::parse_with(input, &ParseOptions::default())
+    }
+
+    /// Parses a raw query string with custom parameter names.
+    ///
+    /// The names come from [`ParseOptions`]; the bracket notation is derived from them, so the
+    /// filter named `f` is read as `f[name]=value`. Parameters that do not match the configured
+    /// names are ignored, exactly as unknown parameters are with the default names.
+    pub fn parse_with(input: &str, options: &ParseOptions) -> Result<Self, QueryBuilderError> {
         let mut params = Self::default();
         let input = input.strip_prefix('?').unwrap_or(input);
         if input.is_empty() {
             return Ok(params);
         }
         for (key, value) in form_urlencoded::parse(input.as_bytes()) {
-            params.ingest_pair(key.as_ref(), value.as_ref())?;
+            params.ingest_pair(key.as_ref(), value.as_ref(), options)?;
         }
         Ok(params)
     }
@@ -66,55 +142,90 @@ impl RawQueryParams {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        Self::from_pairs_with(pairs, &ParseOptions::default())
+    }
+
+    /// Builds params from already-decoded key/value pairs with custom parameter names.
+    ///
+    /// This is the counterpart of [`Self::parse_with`] for framework extractors that expose
+    /// query params as a map or iterator.
+    pub fn from_pairs_with<I, K, V>(
+        pairs: I,
+        options: &ParseOptions,
+    ) -> Result<Self, QueryBuilderError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
         let mut params = Self::default();
         for (key, value) in pairs {
-            params.ingest_pair(key.as_ref(), value.as_ref())?;
+            params.ingest_pair(key.as_ref(), value.as_ref(), options)?;
         }
         Ok(params)
     }
 
-    fn ingest_pair(&mut self, key: &str, value: &str) -> Result<(), QueryBuilderError> {
-        if key == "filter" {
-            return Err(QueryBuilderError::MalformedQuery(
-                "filter must use bracket notation, e.g. filter[name]=value".into(),
-            ));
+    fn ingest_pair(
+        &mut self,
+        key: &str,
+        value: &str,
+        options: &ParseOptions,
+    ) -> Result<(), QueryBuilderError> {
+        if key == options.filter {
+            return Err(QueryBuilderError::MalformedQuery(format!(
+                "{} must use bracket notation, e.g. {}[name]=value",
+                options.filter, options.filter
+            )));
         }
-        if key == "sort" {
-            push_list(&mut self.sorts, value, "sort")?;
+        if key == options.sort {
+            push_list(&mut self.sorts, value, &options.sort)?;
             return Ok(());
         }
-        if key == "include" {
-            push_list(&mut self.includes, value, "include")?;
+        if key == options.include {
+            push_list(&mut self.includes, value, &options.include)?;
             return Ok(());
         }
-        if key == "fields" {
-            let values = parse_list(value, "fields")?;
+        if key == options.fields {
+            let values = parse_list(value, &options.fields)?;
             self.fields.entry(None).or_default().extend(values);
             return Ok(());
         }
 
-        if let Some(name) = parse_bracket_key(key, FILTER_PREFIX, "filter")? {
-            let values = parse_list(value, &format!("filter[{name}]"))?;
-            self.filters.entry(name).or_default().extend(values);
+        let filter_prefix = bracket_prefix(&options.filter);
+        if let Some(name) = parse_bracket_key(key, &filter_prefix, &options.filter)? {
+            // The value is kept raw: the delimiter that splits it is configured in the builder,
+            // where the filter is already known (#36).
+            let raw = value.trim();
+            if raw.is_empty() {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "`{}[{name}]` must not be empty",
+                    options.filter
+                )));
+            }
+            self.filters.entry(name).or_default().push(raw.to_owned());
             return Ok(());
         }
-        if let Some(name) = parse_bracket_key(key, FIELDS_PREFIX, "fields")? {
-            let values = parse_list(value, &format!("fields[{name}]"))?;
+        let fields_prefix = bracket_prefix(&options.fields);
+        if let Some(name) = parse_bracket_key(key, &fields_prefix, &options.fields)? {
+            let values = parse_list(value, &format!("{}[{name}]", options.fields))?;
             self.fields.entry(Some(name)).or_default().extend(values);
             return Ok(());
         }
-        if key == "page" {
-            return Err(QueryBuilderError::MalformedQuery(
-                "page must use bracket notation, e.g. page[number]=2".into(),
-            ));
+        if key == options.page {
+            return Err(QueryBuilderError::MalformedQuery(format!(
+                "{} must use bracket notation, e.g. {}[number]=2",
+                options.page, options.page
+            )));
         }
-        if let Some(name) = parse_bracket_key(key, PAGE_PREFIX, "page")? {
+        let page_prefix = bracket_prefix(&options.page);
+        if let Some(name) = parse_bracket_key(key, &page_prefix, &options.page)? {
             let is_number = match name.as_str() {
                 "number" => true,
                 "size" => false,
                 _ => {
                     return Err(QueryBuilderError::MalformedQuery(format!(
-                        "`page[{name}]` is not a valid pagination parameter"
+                        "`{}[{name}]` is not a valid pagination parameter",
+                        options.page
                     )));
                 }
             };
@@ -127,13 +238,14 @@ impl RawQueryParams {
             };
             if slot.replace(parsed).is_some() {
                 return Err(QueryBuilderError::MalformedQuery(format!(
-                    "`page[{name}]` must not be repeated"
+                    "`{}[{name}]` must not be repeated",
+                    options.page
                 )));
             }
             return Ok(());
         }
 
-        if is_malformed_known_key(key) {
+        if is_malformed_known_key(key, options) {
             return Err(QueryBuilderError::MalformedQuery(format!(
                 "`{key}` is not a valid parameter"
             )));
@@ -171,10 +283,21 @@ fn parse_bracket_key(
     Ok(Some(inner.to_string()))
 }
 
-fn is_malformed_known_key(key: &str) -> bool {
-    KNOWN_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
-        || key.starts_with("sort[")
-        || key.starts_with("include[")
+fn is_malformed_known_key(key: &str, options: &ParseOptions) -> bool {
+    [
+        &options.filter,
+        &options.sort,
+        &options.include,
+        &options.fields,
+        &options.page,
+    ]
+    .iter()
+    .any(|name| key.starts_with(&bracket_prefix(name)))
+}
+
+/// The bracket prefix of a parameter name: the filter named `f` is read as `f[name]=value`.
+fn bracket_prefix(name: &str) -> String {
+    format!("{name}[")
 }
 
 fn parse_page_value(name: &str, value: &str) -> Result<usize, QueryBuilderError> {
@@ -240,13 +363,13 @@ mod tests {
         );
     }
 
-    // RF-01.2
+    // RF-01.2 — the values are split by the builder, where the filter is known (#36)
     #[test]
-    fn parses_comma_separated_filter_values_in_order() {
+    fn keeps_the_comma_separated_filter_value_raw() {
         let params = parse("filter[status]=active,pending");
         assert_eq!(
             params.filters.get("status").unwrap(),
-            &["active".to_string(), "pending".to_string()]
+            &["active,pending".to_string()]
         );
     }
 
@@ -380,12 +503,14 @@ mod tests {
     }
 
     #[test]
-    fn trims_tokens_and_discards_empty_commas() {
+    fn trims_the_raw_filter_value_and_discards_empty_commas_in_the_includes() {
         let params =
             parse("filter[status]=active,%20pending%20,,&include=roles,%20posts.comments%20");
+        // The filter value is kept raw (only its edges are trimmed); the tokens are trimmed when
+        // the builder splits it (#36).
         assert_eq!(
             params.filters.get("status").unwrap(),
-            &["active".to_string(), "pending".to_string()]
+            &["active, pending ,,".to_string()]
         );
         assert_eq!(params.includes, ["roles", "posts.comments"]);
     }
@@ -445,7 +570,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             params.filters.get("status").unwrap(),
-            &["active".to_string(), "pending".to_string()]
+            &["active,pending".to_string()]
         );
         assert_eq!(params.sorts, ["-created_at"]);
         assert_eq!(params.includes, ["posts.comments"]);
@@ -560,5 +685,152 @@ mod tests {
             &["active".to_string()]
         );
         assert_eq!(params.sorts, ["-id"]);
+    }
+
+    // #37
+    #[test]
+    fn the_default_parse_options_keep_the_current_parameter_names() {
+        let options = ParseOptions::default();
+        assert_eq!(options.filter, "filter");
+        assert_eq!(options.sort, "sort");
+        assert_eq!(options.include, "include");
+        assert_eq!(options.fields, "fields");
+        assert_eq!(options.page, "page");
+    }
+
+    #[test]
+    fn parses_with_custom_parameter_names() {
+        let options = custom_options();
+        let params = RawQueryParams::parse_with(
+            "f[status]=active&s=name,-id&i=posts.comments&fl[posts]=id,title&p[number]=2",
+            &options,
+        )
+        .unwrap();
+
+        assert_eq!(
+            params.filters.get("status").unwrap(),
+            &["active".to_string()]
+        );
+        assert_eq!(params.sorts, ["name", "-id"]);
+        assert_eq!(params.includes, ["posts.comments"]);
+        assert_eq!(
+            params.fields.get(&Some("posts".to_string())).unwrap(),
+            &["id".to_string(), "title".to_string()]
+        );
+        assert_eq!(
+            params.page,
+            Some(PageRequest {
+                number: Some(2),
+                size: None,
+            })
+        );
+    }
+
+    #[test]
+    fn ignores_parameters_that_do_not_match_the_custom_names() {
+        let options = custom_options();
+        let params =
+            RawQueryParams::parse_with("filter[status]=active&sort=name&include=posts", &options)
+                .unwrap();
+
+        assert!(params.filters.is_empty());
+        assert!(params.sorts.is_empty());
+        assert!(params.includes.is_empty());
+    }
+
+    #[test]
+    fn the_default_names_are_not_parsed_when_custom_names_are_used() {
+        let options = custom_options();
+        let params = RawQueryParams::parse_with("filter[status]=active", &options).unwrap();
+        assert!(params.filters.is_empty());
+    }
+
+    #[test]
+    fn a_custom_filter_name_still_rejects_the_bare_name() {
+        let options = custom_options();
+        let err = RawQueryParams::parse_with("f=status", &options).unwrap_err();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_custom_sort_name_still_rejects_brackets() {
+        let options = custom_options();
+        let err = RawQueryParams::parse_with("s[name]=asc", &options).unwrap_err();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn the_default_options_behave_like_the_current_parser() {
+        let params = RawQueryParams::parse_with(
+            "filter[status]=active&sort=name&include=posts&fields[posts]=id&page[size]=10",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            params.filters.get("status").unwrap(),
+            &["active".to_string()]
+        );
+        assert_eq!(params.sorts, ["name"]);
+        assert_eq!(params.includes, ["posts"]);
+        assert_eq!(
+            params.fields.get(&Some("posts".to_string())).unwrap(),
+            &["id".to_string()]
+        );
+        assert_eq!(
+            params.page,
+            Some(PageRequest {
+                number: None,
+                size: Some(10),
+            })
+        );
+    }
+
+    #[test]
+    fn from_pairs_with_uses_the_custom_parameter_names() {
+        let options = custom_options();
+        let params = RawQueryParams::from_pairs_with(
+            [("f[status]", "active"), ("s", "name"), ("fl[posts]", "id")],
+            &options,
+        )
+        .unwrap();
+
+        assert_eq!(
+            params.filters.get("status").unwrap(),
+            &["active".to_string()]
+        );
+        assert_eq!(params.sorts, ["name"]);
+        assert_eq!(
+            params.fields.get(&Some("posts".to_string())).unwrap(),
+            &["id".to_string()]
+        );
+    }
+
+    // #36
+    #[test]
+    fn keeps_the_raw_filter_value() {
+        let params = parse("filter[status]=active,pending");
+        assert_eq!(
+            params.filters.get("status").unwrap(),
+            &["active,pending".to_string()]
+        );
+    }
+
+    #[test]
+    fn trims_the_raw_filter_value() {
+        let params = parse("filter[status]=%20active,pending%20");
+        assert_eq!(
+            params.filters.get("status").unwrap(),
+            &["active,pending".to_string()]
+        );
+    }
+
+    fn custom_options() -> ParseOptions {
+        ParseOptions::default()
+            .with_filter("f")
+            .with_sort("s")
+            .with_include("i")
+            .with_fields("fl")
+            .with_page("p")
     }
 }

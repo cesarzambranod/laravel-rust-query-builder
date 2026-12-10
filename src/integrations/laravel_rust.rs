@@ -3,14 +3,15 @@
 //! The feature depends on Laravel Rust 0.2.0. Applications must enable a database driver on
 //! their Laravel Rust dependency; this adapter deliberately does not choose one.
 
-use laravel::db::{Builder, Expr, all, any};
+use laravel::db::{Builder, Condition, Expr, all, any};
 use laravel::http::Request;
 
 use crate::QueryBuilder;
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
-    MAX_PAGINATION_VALUE, ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode, FilterOperator,
+    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode, ResolvedQueryPlan,
+    SortDirection,
 };
 
 /// Resolves the raw query string from a Laravel Rust request with the core parser and allowlists.
@@ -44,12 +45,94 @@ where
     Map: ColumnMap<M>,
 {
     for filter in &plan.filters {
+        if filter.relation.is_some() {
+            // Relation-scoped filters are applied by apply_relation_filters.
+            continue;
+        }
         query = apply_filter(query, filter, map)?;
+    }
+    for group in &plan.groups {
+        query = apply_group(query, group, map)?;
     }
     for sort in &plan.sorts {
         query = apply_sort(query, sort, map)?;
     }
     Ok(query)
+}
+
+/// Applies a filter group as a single condition.
+///
+/// The members of an OR group are combined with `any` and the members of an AND group with
+/// `all`; the groups themselves are combined with `AND`.
+fn apply_group<M, Map>(
+    query: Builder<M>,
+    group: &AppliedFilterGroup<Builder<M>>,
+    map: &Map,
+) -> Result<Builder<M>, QueryBuilderError>
+where
+    Map: ColumnMap<M>,
+{
+    let mut conditions: Vec<Condition> = Vec::with_capacity(group.members.len());
+    for member in &group.members {
+        let column = mapped_column(map, &member.field, "filter")?;
+        let condition = match &member.mode {
+            FilterMode::Exact => any(group
+                .values
+                .iter()
+                .map(|value| column.clone().eq(value.as_str()))),
+            FilterMode::Partial => any(group
+                .values
+                .iter()
+                .map(|value| column.clone().contains(value))),
+            FilterMode::BeginsWith => any(group
+                .values
+                .iter()
+                .map(|value| column.clone().starts_with(value))),
+            FilterMode::EndsWith => any(group
+                .values
+                .iter()
+                .map(|value| column.clone().ends_with(value))),
+            FilterMode::Operator { operator } => match operator {
+                FilterOperator::Equal => any(group
+                    .values
+                    .iter()
+                    .map(|value| column.clone().eq(value.as_str()))),
+                FilterOperator::NotEqual => match group.values.as_slice() {
+                    [one] => column.ne(one.as_str()),
+                    many => column.is_not_in(many.iter().map(|value| value.as_str())),
+                },
+                FilterOperator::LessThan => all(group
+                    .values
+                    .iter()
+                    .map(|value| column.clone().lt(value.as_str()))),
+                FilterOperator::LessThanOrEqual => all(group
+                    .values
+                    .iter()
+                    .map(|value| column.clone().le(value.as_str()))),
+                FilterOperator::GreaterThan => all(group
+                    .values
+                    .iter()
+                    .map(|value| column.clone().gt(value.as_str()))),
+                FilterOperator::GreaterThanOrEqual => all(group
+                    .values
+                    .iter()
+                    .map(|value| column.clone().ge(value.as_str()))),
+            },
+            FilterMode::Custom(_) => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{}` uses a custom handler and cannot take part in a filter group",
+                    member.field
+                )));
+            }
+        };
+        conditions.push(condition);
+    }
+
+    let condition = match group.conjunction {
+        FilterConjunction::Or => any(conditions),
+        FilterConjunction::And => all(conditions),
+    };
+    Ok(query.filter(condition))
 }
 
 fn apply_filter<M, Map>(
@@ -168,6 +251,54 @@ pub trait RelationMap<M> {
         let _ = (query, path);
         None
     }
+
+    /// Applies a relation-scoped filter, such as `filter[posts.title]=x`.
+    ///
+    /// The implementation builds the condition with the typed relation (`has_where` or
+    /// `doesnt_have_where`) and returns the query. `relation` is the dotted relation path
+    /// (`posts`) and `column` the name of the column of the related entity. Return `None` when
+    /// the relation is not mapped.
+    fn filter_relation(
+        &self,
+        query: Builder<M>,
+        relation: &str,
+        column: &str,
+        mode: RelationFilterMode,
+        values: &[String],
+    ) -> Option<Builder<M>> {
+        let _ = (query, relation, column, mode, values);
+        None
+    }
+}
+
+/// Applies the relation-scoped filters of the plan through the relation map.
+///
+/// A filter whose name carries a relation path, such as `filter[posts.title]`, keeps the root
+/// rows that have a related row matching the values. The root filters of the plan are not
+/// touched: they are applied by [`apply_filters_and_sorts`].
+pub fn apply_relation_filters<M, Map>(
+    mut query: Builder<M>,
+    plan: &ResolvedQueryPlan<Builder<M>>,
+    map: &Map,
+) -> Result<Builder<M>, QueryBuilderError>
+where
+    Map: RelationMap<M>,
+{
+    for filter in &plan.filters {
+        let Some(relation) = &filter.relation else {
+            continue;
+        };
+        let relation_path = relation.join(".");
+        let mode = filter.relation_mode()?;
+        query = map
+            .filter_relation(query, &relation_path, filter.column(), mode, &filter.values)
+            .ok_or_else(|| {
+                QueryBuilderError::MalformedQuery(format!(
+                    "no Laravel Rust relation filter mapping for `{relation_path}`"
+                ))
+            })?;
+    }
+    Ok(query)
 }
 
 /// Applies the plan's validated `page[number]`/`page[size]` as `LIMIT`/`OFFSET`.
