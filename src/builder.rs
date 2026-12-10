@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::error::QueryBuilderError;
 use crate::plan::{
     AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterGroupMember,
-    FilterMode, FilterOperator, IncludeKind, IncludePath, MAX_PAGINATION_VALUE, ResolvedPagination,
-    ResolvedQueryPlan, SortDirection,
+    FilterMatchMode, FilterMode, FilterOperator, IncludeKind, IncludePath, MAX_PAGINATION_VALUE,
+    ResolvedPagination, ResolvedQueryPlan, SortDirection,
 };
 use crate::query_params::RawQueryParams;
 
@@ -25,6 +25,32 @@ pub trait FilterHandler<Ctx>: Send + Sync {
     /// Applies the filter named `field` with the raw `values` from the query string.
     fn apply(&self, ctx: &mut Ctx, field: &str, values: &[String])
     -> Result<(), QueryBuilderError>;
+}
+
+/// A filter whose condition the application builds.
+///
+/// It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::scope`: the
+/// application registers the scope under a name and the handler decides what the values mean.
+/// The handler receives the matching of the filter, so one handler can serve an exact and a
+/// partial scope.
+///
+/// The handler never receives a client-supplied name: the name is the one the application
+/// registered.
+pub trait ScopeHandler<Ctx>: Send + Sync {
+    /// Validates raw values before plan application. Default: accept.
+    fn validate(&self, _field: &str, _values: &[String]) -> Result<(), QueryBuilderError> {
+        Ok(())
+    }
+
+    /// Applies the scope named `field` with the raw `values` from the query string and the
+    /// matching the filter was registered with.
+    fn apply(
+        &self,
+        ctx: &mut Ctx,
+        field: &str,
+        values: &[String],
+        mode: FilterMatchMode,
+    ) -> Result<(), QueryBuilderError>;
 }
 
 /// Applies one sort to `Ctx`.
@@ -212,12 +238,51 @@ impl<Ctx> QueryBuilder<Ctx> {
         self
     }
 
+    /// Allows a filter whose condition the application builds.
+    ///
+    /// It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::scope`: the
+    /// handler receives the values the client sent and the matching of the filter, and decides
+    /// what they mean. The name never becomes an identifier.
+    ///
+    /// Registering a matching mode after the scope keeps the handler: the matching only says how
+    /// the values are matched. Registering a custom filter replaces the scope.
+    pub fn allow_scope_filter(
+        mut self,
+        name: impl Into<String>,
+        handler: impl ScopeHandler<Ctx> + 'static,
+    ) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        let match_mode = entry.mode.match_mode().unwrap_or(FilterMatchMode::Exact);
+        entry.mode = FilterMode::Scope {
+            handler: Arc::new(handler),
+            match_mode,
+        };
+        self
+    }
+
     /// Sets the mode of a filter, keeping its default, ignored values and delimiter.
     fn set_mode(&mut self, name: String, mode: FilterMode<Ctx>) {
         let entry = self
             .allowed_filters
             .entry(name)
             .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        // A scope keeps its handler when the matching changes: the matching only says how the
+        // values are matched, and the scope builds the condition.
+        let scope = match &entry.mode {
+            FilterMode::Scope { handler, .. } => Some(Arc::clone(handler)),
+            _ => None,
+        };
+        if let (Some(handler), Some(match_mode)) = (scope, mode.match_mode()) {
+            entry.mode = FilterMode::Scope {
+                handler,
+                match_mode,
+            };
+            return;
+        }
         entry.mode = mode;
     }
 
@@ -511,8 +576,17 @@ impl<Ctx> QueryBuilder<Ctx> {
         plan: &ResolvedQueryPlan<Ctx>,
     ) -> Result<(), QueryBuilderError> {
         for filter in &plan.filters {
-            if let FilterMode::Custom(handler) = &filter.mode {
-                handler.apply(ctx, &filter.field, &filter.values)?;
+            match &filter.mode {
+                FilterMode::Custom(handler) => {
+                    handler.apply(ctx, &filter.field, &filter.values)?;
+                }
+                FilterMode::Scope {
+                    handler,
+                    match_mode,
+                } => {
+                    handler.apply(ctx, &filter.field, &filter.values, *match_mode)?;
+                }
+                _ => {}
             }
         }
         for sort in &plan.sorts {
@@ -557,8 +631,10 @@ impl<Ctx> QueryBuilder<Ctx> {
                 }
                 continue;
             }
-            if let FilterMode::Custom(handler) = &allowed.mode {
-                handler.validate(name, &effective)?;
+            match &allowed.mode {
+                FilterMode::Custom(handler) => handler.validate(name, &effective)?,
+                FilterMode::Scope { handler, .. } => handler.validate(name, &effective)?,
+                _ => {}
             }
             let relation = self.filter_scope(name, allowed)?;
             resolved.insert(name.clone(), (relation, effective));
@@ -577,8 +653,14 @@ impl<Ctx> QueryBuilder<Ctx> {
             let Some(default) = &allowed.default else {
                 continue;
             };
-            if let FilterMode::Custom(handler) = &allowed.mode {
-                handler.validate(name, std::slice::from_ref(default))?;
+            match &allowed.mode {
+                FilterMode::Custom(handler) => {
+                    handler.validate(name, std::slice::from_ref(default))?
+                }
+                FilterMode::Scope { handler, .. } => {
+                    handler.validate(name, std::slice::from_ref(default))?;
+                }
+                _ => {}
             }
             let relation = self.filter_scope(name, allowed)?;
             resolved.insert(name.clone(), (relation, vec![default.clone()]));
@@ -617,10 +699,18 @@ impl<Ctx> QueryBuilder<Ctx> {
                 "the relation filter `{name}` must carry a relation path"
             )));
         };
-        if matches!(allowed.mode, FilterMode::Custom(_)) {
-            return Err(QueryBuilderError::MalformedQuery(format!(
-                "filter `{name}` uses a custom handler and cannot be scoped to a relation"
-            )));
+        match &allowed.mode {
+            FilterMode::Custom(_) => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{name}` uses a custom handler and cannot be scoped to a relation"
+                )));
+            }
+            FilterMode::Scope { .. } => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{name}` uses a scope handler and cannot be scoped to a relation"
+                )));
+            }
+            _ => {}
         }
         Ok(Some(relation))
     }
@@ -652,10 +742,18 @@ impl<Ctx> QueryBuilder<Ctx> {
                     "filter group `{name}` cannot use the relation filter `{member}`"
                 )));
             }
-            if matches!(allowed.mode, FilterMode::Custom(_)) {
-                return Err(QueryBuilderError::MalformedQuery(format!(
-                    "filter group `{name}` cannot use the custom filter `{member}`"
-                )));
+            match &allowed.mode {
+                FilterMode::Custom(_) => {
+                    return Err(QueryBuilderError::MalformedQuery(format!(
+                        "filter group `{name}` cannot use the custom filter `{member}`"
+                    )));
+                }
+                FilterMode::Scope { .. } => {
+                    return Err(QueryBuilderError::MalformedQuery(format!(
+                        "filter group `{name}` cannot use the scope filter `{member}`"
+                    )));
+                }
+                _ => {}
             }
             members.push(FilterGroupMember {
                 field: member.clone(),
@@ -883,6 +981,13 @@ impl<Ctx> Clone for FilterMode<Ctx> {
                 operator: *operator,
             },
             Self::Custom(handler) => Self::Custom(Arc::clone(handler)),
+            Self::Scope {
+                handler,
+                match_mode,
+            } => Self::Scope {
+                handler: Arc::clone(handler),
+                match_mode: *match_mode,
+            },
         }
     }
 }
@@ -962,8 +1067,8 @@ mod tests {
     use super::*;
     use crate::error::QueryBuilderError;
     use crate::plan::{
-        FilterConjunction, FilterMode, FilterOperator, IncludeKind, RelationFilterMode,
-        ResolvedPagination, SortDirection,
+        FilterConjunction, FilterMatchMode, FilterMode, FilterOperator, IncludeKind,
+        RelationFilterMode, ResolvedPagination, SortDirection,
     };
     use crate::query_params::RawQueryParams;
 
@@ -2141,5 +2246,122 @@ mod tests {
             .unwrap();
         assert_eq!(plan.filters[0].values, ["a", "b"]);
         assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+    }
+
+    // #42
+    struct Scope;
+    impl ScopeHandler<FakeQuery> for Scope {
+        fn apply(
+            &self,
+            ctx: &mut FakeQuery,
+            field: &str,
+            values: &[String],
+            mode: FilterMatchMode,
+        ) -> Result<(), QueryBuilderError> {
+            ctx.calls.push(format!(
+                "{field}:{}:{}",
+                values.join(","),
+                match mode {
+                    FilterMatchMode::Exact => "exact",
+                    FilterMatchMode::Partial => "partial",
+                    FilterMatchMode::BeginsWith => "begins",
+                    FilterMatchMode::EndsWith => "ends",
+                    FilterMatchMode::Operator(_) => "operator",
+                }
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_scope_filter_receives_the_values_the_client_sent() {
+        let builder = QueryBuilder::<FakeQuery>::new().allow_scope_filter("popular", Scope);
+        let plan = builder.resolve(&params("filter[popular]=a,b")).unwrap();
+
+        assert_eq!(plan.filters[0].field, "popular");
+        assert_eq!(plan.filters[0].values, ["a", "b"]);
+
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["popular:a,b:exact"]);
+    }
+
+    #[test]
+    fn a_scope_filter_receives_the_matching_mode() {
+        let builder = QueryBuilder::<FakeQuery>::new()
+            .allow_scope_filter("popular", Scope)
+            .allow_partial_filter("popular");
+        let plan = builder.resolve(&params("filter[popular]=a")).unwrap();
+
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["popular:a:partial"]);
+    }
+
+    #[test]
+    fn a_scope_filter_keeps_the_matching_mode_it_was_registered_with() {
+        let builder = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("popular")
+            .allow_scope_filter("popular", Scope);
+        let plan = builder.resolve(&params("filter[popular]=a")).unwrap();
+
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["popular:a:partial"]);
+    }
+
+    #[test]
+    fn a_scope_filter_validates_the_values_during_resolve() {
+        struct Validated;
+        impl ScopeHandler<FakeQuery> for Validated {
+            fn validate(&self, field: &str, values: &[String]) -> Result<(), QueryBuilderError> {
+                if values.iter().any(|value| value == "bad") {
+                    return Err(QueryBuilderError::InvalidFilterValue {
+                        filter: field.to_owned(),
+                        value: "bad".into(),
+                        reason: "nope".into(),
+                    });
+                }
+                Ok(())
+            }
+            fn apply(
+                &self,
+                _ctx: &mut FakeQuery,
+                _field: &str,
+                _values: &[String],
+                _mode: FilterMatchMode,
+            ) -> Result<(), QueryBuilderError> {
+                Ok(())
+            }
+        }
+
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_scope_filter("popular", Validated)
+            .resolve(&params("filter[popular]=bad"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+    }
+
+    #[test]
+    fn a_scope_filter_of_a_relation_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_scope_filter("posts.title", Scope)
+            .allow_relation_filter("posts.title")
+            .resolve(&params("filter[posts.title]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_scope_filter_cannot_be_a_group_member() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_scope_filter("popular", Scope)
+            .allow_filter_group("q", FilterGroup::or(["popular"]))
+            .resolve(&params("filter[q]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
     }
 }

@@ -363,6 +363,15 @@ where
         handler.apply(&mut select, &filter.field, &filter.values)?;
         return Ok(select);
     }
+    if let FilterMode::Scope {
+        handler,
+        match_mode,
+    } = &filter.mode
+    {
+        // The scope builds its own condition. If apply() fails, discard select.
+        handler.apply(&mut select, &filter.field, &filter.values, *match_mode)?;
+        return Ok(select);
+    }
     let expr = filter_expression(&filter.field, &filter.mode, &filter.values, map)?;
     Ok(select.filter(expr))
 }
@@ -460,6 +469,9 @@ where
             };
             Ok(cond)
         }
+        FilterMode::Scope { .. } => Err(QueryBuilderError::MalformedQuery(format!(
+            "filter `{field}` uses a scope handler and cannot be applied as a condition"
+        ))),
         FilterMode::Custom(_) => Err(QueryBuilderError::MalformedQuery(format!(
             "filter `{field}` uses a custom handler and cannot take part in a filter group"
         ))),
@@ -638,8 +650,8 @@ mod tests {
     )]
 
     use super::*;
-    use crate::builder::{FilterGroup, FilterHandler, QueryBuilder};
-    use crate::plan::ResolvedPagination;
+    use crate::builder::{FilterGroup, FilterHandler, QueryBuilder, ScopeHandler};
+    use crate::plan::{FilterMatchMode, ResolvedPagination};
     use crate::query_params::RawQueryParams;
     use sea_orm::{DatabaseBackend, QuerySelect, QueryTrait, entity::prelude::*};
 
@@ -1042,6 +1054,43 @@ mod tests {
 
         let err = relation_fields(&plan, "comments").err().unwrap();
         assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    // #42
+    #[test]
+    fn a_scope_filter_is_applied_by_the_adapter() {
+        struct Popular;
+        impl ScopeHandler<Select<Entity>> for Popular {
+            fn apply(
+                &self,
+                ctx: &mut Select<Entity>,
+                field: &str,
+                values: &[String],
+                mode: FilterMatchMode,
+            ) -> Result<(), QueryBuilderError> {
+                let column = match field {
+                    "popular" => Column::Status,
+                    _ => return Err(QueryBuilderError::DisallowedFilter(field.into())),
+                };
+                let value = values.first().cloned().unwrap_or_default();
+                let condition = match mode {
+                    FilterMatchMode::Exact => column.eq(value),
+                    FilterMatchMode::Partial => column.contains(value),
+                    _ => column.eq(value),
+                };
+                *ctx = ctx.clone().filter(condition);
+                Ok(())
+            }
+        }
+
+        let raw = RawQueryParams::parse("filter[popular]=active").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_scope_filter("popular", Popular)
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
     }
 
     #[test]

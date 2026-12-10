@@ -170,6 +170,12 @@ where
                     member.field
                 )));
             }
+            FilterMode::Scope { .. } => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{}` uses a scope handler and cannot take part in a filter group",
+                    member.field
+                )));
+            }
         };
         conditions.push(condition);
     }
@@ -249,6 +255,13 @@ where
                     .map(|value| column.clone().ge(value.as_str()))),
             };
             Ok(query.filter(condition))
+        }
+        FilterMode::Scope {
+            handler,
+            match_mode,
+        } => {
+            handler.apply(&mut query, &filter.field, &filter.values, *match_mode)?;
+            Ok(query)
         }
         FilterMode::Custom(handler) => {
             handler.apply(&mut query, &filter.field, &filter.values)?;

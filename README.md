@@ -392,6 +392,48 @@ assert_eq!(plan.filters[0].values, ["acme"]);
 # Ok(()) }
 ```
 
+### Scope filters
+
+A scope filter hands the values the client sent to the application, which builds the condition. It
+is the counterpart of spatie/laravel-query-builder's `AllowedFilter::scope`: the scope is
+registered under a name and the handler decides what the values mean.
+
+```rust
+use laravel_rust_query_builder::{FilterMatchMode, QueryBuilder, QueryBuilderError, ScopeHandler};
+
+struct Popular;
+
+impl ScopeHandler<()> for Popular {
+    fn apply(
+        &self,
+        _ctx: &mut (),
+        _field: &str,
+        values: &[String],
+        _mode: FilterMatchMode,
+    ) -> Result<(), QueryBuilderError> {
+        // The application builds the condition with the values it received.
+        Ok(())
+    }
+}
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_scope_filter("popular", Popular)
+    .resolve_str("filter[popular]=active")?;
+
+assert_eq!(plan.filters[0].values, ["active"]);
+# Ok(()) }
+```
+
+The handler receives the values **and** the matching of the filter, so one handler can serve an
+exact and a partial scope: register the matching with `allow_partial_filter` (or another
+matching mode) and the handler receives `FilterMatchMode::Partial`. Registering a matching keeps
+the handler; registering a custom filter replaces the scope.
+
+The scope is applied by the adapters like a custom filter. It cannot be scoped to a relation nor
+be a member of a filter group: both are a `MalformedQuery`, because the scope builds the
+condition of the root resource itself.
+
 ## Pagination
 
 Pagination is **denied by default**: a request with `page[...]` fails until you enable it.
@@ -802,7 +844,7 @@ status of every topic is one of:
 | Ignored values | `AllowedFilter::ignore` | `allow_filter_ignoring` | Covered |
 | Group of filters | `AllowedFilter::groupOr` / `groupAnd` | `allow_filter_group` with `FilterGroup::or` / `and` | Covered |
 | Filter of a relation | `whereHas` over the relation | `allow_relation_filter("posts.title")` and `apply_relation_filters` | Covered |
-| `scope` filter | `AllowedFilter::scope` | Not supported | Gap ([#42](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/42)) |
+| `scope` filter | `AllowedFilter::scope` | `allow_scope_filter`, with the handler that builds the condition | Covered |
 | `trashed` filter | `AllowedFilter::trashed` | Not supported | Gap ([#43](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/43)) |
 | Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | Not supported | Gap ([#44](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/44)) |
 | `nullable` filter | `AllowedFilter::nullable` | Not supported | Gap ([#45](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/45)) |
@@ -942,6 +984,9 @@ assert_eq!(ctx.calls, ["age=21"]);
 
 If a handler implements only `apply()` and fails half-way, the context may be partially mutated:
 discard it.
+
+A filter whose condition the application builds **under a name** is a scope filter: see
+[Scope filters](#scope-filters).
 
 ## Behavior notes
 

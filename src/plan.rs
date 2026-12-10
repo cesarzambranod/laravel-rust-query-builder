@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::builder::{FilterHandler, SortHandler};
+use crate::builder::{FilterHandler, ScopeHandler, SortHandler};
 use crate::error::QueryBuilderError;
 
 /// The direction of a sort.
@@ -77,25 +77,60 @@ pub enum FilterMode<Ctx> {
     },
     /// A handler validates the values and applies the filter itself.
     Custom(Arc<dyn FilterHandler<Ctx>>),
+    /// A scope: the application builds the condition with the values it receives.
+    Scope {
+        /// The handler that builds the scope.
+        handler: Arc<dyn ScopeHandler<Ctx>>,
+        /// The matching the scope applies to the values.
+        match_mode: FilterMatchMode,
+    },
 }
 
-/// The mode of a relation-scoped filter.
+impl<Ctx> FilterMode<Ctx> {
+    /// The matching of the filter, when it is a column-based one.
+    ///
+    /// A custom filter and a scope build their condition themselves, so they have no matching of
+    /// their own: the scope carries the matching the application registered it with.
+    pub fn match_mode(&self) -> Option<FilterMatchMode> {
+        match self {
+            Self::Exact => Some(FilterMatchMode::Exact),
+            Self::Partial => Some(FilterMatchMode::Partial),
+            Self::BeginsWith => Some(FilterMatchMode::BeginsWith),
+            Self::EndsWith => Some(FilterMatchMode::EndsWith),
+            Self::Operator { operator } => Some(FilterMatchMode::Operator(*operator)),
+            Self::Custom(_) | Self::Scope { .. } => None,
+        }
+    }
+
+    /// Whether the mode carries a handler that builds the condition itself.
+    pub fn has_handler(&self) -> bool {
+        matches!(self, Self::Custom(_) | Self::Scope { .. })
+    }
+}
+
+/// How a filter matches its values, without a handler.
 ///
-/// It mirrors the column-based filter modes of the core, minus the custom handler: a custom
-/// handler mutates the root query and cannot be applied to a related entity.
+/// It is the set of matchings a column-based filter can have: the matching a scope receives and
+/// the matching a relation-scoped filter is applied with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelationFilterMode {
-    /// The values match the related column exactly.
+pub enum FilterMatchMode {
+    /// The values match the column exactly.
     Exact,
-    /// The values match the related column partially.
+    /// The values match the column partially.
     Partial,
-    /// The values match the beginning of the related column.
+    /// The values match the beginning of the column.
     BeginsWith,
-    /// The values match the end of the related column.
+    /// The values match the end of the column.
     EndsWith,
     /// The values are compared with an explicit comparison operator.
     Operator(FilterOperator),
 }
+
+/// The mode of a relation-scoped filter.
+///
+/// It mirrors the column-based filter modes of the core, minus the handlers: a handler mutates
+/// the root query and cannot be applied to a related entity.
+pub type RelationFilterMode = FilterMatchMode;
 
 /// A filter that passed the allowlist.
 pub struct AppliedFilter<Ctx> {
@@ -141,6 +176,10 @@ impl<Ctx> AppliedFilter<Ctx> {
                 "filter `{}` uses a custom handler and cannot be scoped to a relation",
                 self.field
             ))),
+            FilterMode::Scope { .. } => Err(QueryBuilderError::MalformedQuery(format!(
+                "filter `{}` uses a scope handler and cannot be scoped to a relation",
+                self.field
+            ))),
         }
     }
 
@@ -155,7 +194,8 @@ impl<Ctx> AppliedFilter<Ctx> {
             FilterMode::Partial
             | FilterMode::BeginsWith
             | FilterMode::EndsWith
-            | FilterMode::Custom(_) => None,
+            | FilterMode::Custom(_)
+            | FilterMode::Scope { .. } => None,
         }
     }
 }

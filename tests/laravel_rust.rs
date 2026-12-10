@@ -16,8 +16,8 @@ use laravel_rust_query_builder::integrations::laravel_rust::{
     apply_relation_filters, resolve_request,
 };
 use laravel_rust_query_builder::{
-    FilterGroup, FilterOperator, IncludePath, QueryBuilder, QueryBuilderError, RelationFilterMode,
-    ResolvedPagination, ResolvedQueryPlan,
+    FilterGroup, FilterMatchMode, FilterOperator, IncludePath, QueryBuilder, QueryBuilderError,
+    RelationFilterMode, ResolvedPagination, ResolvedQueryPlan, ScopeHandler,
 };
 
 #[model]
@@ -149,6 +149,43 @@ fn the_conjunction_of_a_group_decides_how_its_members_are_combined() {
         and_debug.contains("Condition(All("),
         "and group: {and_debug}"
     );
+}
+
+// #42
+#[test]
+fn a_scope_filter_is_applied_by_the_adapter() {
+    struct Popular;
+    impl ScopeHandler<Builder<User>> for Popular {
+        fn apply(
+            &self,
+            ctx: &mut Builder<User>,
+            field: &str,
+            values: &[String],
+            mode: FilterMatchMode,
+        ) -> Result<(), QueryBuilderError> {
+            let column = match field {
+                "popular" => col("status"),
+                _ => return Err(QueryBuilderError::DisallowedFilter(field.into())),
+            };
+            let value = values.first().cloned().unwrap_or_default();
+            let condition = match mode {
+                FilterMatchMode::Exact => column.eq(value.as_str()),
+                FilterMatchMode::Partial => column.contains(value.as_str()),
+                _ => column.eq(value.as_str()),
+            };
+            *ctx = ctx.clone().filter(condition);
+            Ok(())
+        }
+    }
+
+    let builder = QueryBuilder::<Builder<User>>::new().allow_scope_filter("popular", Popular);
+    let plan = builder.resolve_str("filter[popular]=active").unwrap();
+
+    let query = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap();
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("status"), "{debug}");
+    assert!(debug.contains("active"), "{debug}");
 }
 
 #[test]
