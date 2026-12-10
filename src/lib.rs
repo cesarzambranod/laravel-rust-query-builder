@@ -12,10 +12,11 @@ pub mod integrations;
 pub mod plan;
 pub mod query_params;
 
-pub use builder::{FilterHandler, QueryBuilder, SortHandler};
+pub use builder::{FilterGroup, FilterHandler, QueryBuilder, SortHandler};
 pub use error::QueryBuilderError;
 pub use plan::{
-    AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
-    ResolvedPagination, ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterGroupMember,
+    FilterMode, FilterOperator, IncludeKind, IncludePath, ResolvedPagination, ResolvedQueryPlan,
+    SortDirection,
 };
 pub use query_params::{PageRequest, ParseOptions, RawQueryParams};

@@ -275,6 +275,7 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
     // Regression: a plan built outside the builder must never panic when it reaches the database.
     let out_of_range = ResolvedQueryPlan {
         filters: Vec::new(),
+        groups: Vec::new(),
         sorts: Vec::new(),
         includes: Vec::new(),
         fields: std::collections::BTreeMap::new(),

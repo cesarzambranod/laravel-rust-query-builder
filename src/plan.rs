@@ -105,6 +105,38 @@ impl<Ctx> AppliedFilter<Ctx> {
     }
 }
 
+/// How the members of a filter group are combined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterConjunction {
+    /// Every member must match: `(a AND b)`.
+    And,
+    /// At least one member must match: `(a OR b)`.
+    Or,
+}
+
+/// One member of a filter group.
+pub struct FilterGroupMember<Ctx> {
+    /// The name of the allowed filter the member stands for.
+    pub field: String,
+    /// How the values of the group are interpreted by this member.
+    pub mode: FilterMode<Ctx>,
+}
+
+/// A group of filters that the client addresses with one parameter.
+///
+/// The client sends the group as `filter[name]=value`. Every member is compared with those
+/// values and the members are combined with the group's conjunction.
+pub struct AppliedFilterGroup<Ctx> {
+    /// The name the client sent, as `filter[name]`.
+    pub name: String,
+    /// How the members are combined.
+    pub conjunction: FilterConjunction,
+    /// The values sent for the group; every member is compared against them.
+    pub values: Vec<String>,
+    /// The members of the group, in the order they were registered.
+    pub members: Vec<FilterGroupMember<Ctx>>,
+}
+
 /// The largest page size or offset the core accepts.
 ///
 /// SQL engines store `LIMIT`/`OFFSET` in signed 64-bit integers, so a plan whose page size or
@@ -177,6 +209,8 @@ impl IncludePath {
 pub struct ResolvedQueryPlan<Ctx> {
     /// Filters to apply, ordered by filter name.
     pub filters: Vec<AppliedFilter<Ctx>>,
+    /// Filter groups to apply, ordered by group name.
+    pub groups: Vec<AppliedFilterGroup<Ctx>>,
     /// Sorts to apply, in the order requested.
     pub sorts: Vec<AppliedSort<Ctx>>,
     /// Relations to eager-load.
@@ -352,6 +386,7 @@ mod tests {
                 mode: FilterMode::Partial,
                 values: vec!["act".into()],
             }],
+            groups: Vec::new(),
             sorts: vec![AppliedSort {
                 field: "name".into(),
                 direction: SortDirection::Asc,

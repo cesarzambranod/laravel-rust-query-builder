@@ -16,7 +16,8 @@ use laravel_rust_query_builder::integrations::laravel_rust::{
     resolve_request,
 };
 use laravel_rust_query_builder::{
-    FilterOperator, QueryBuilder, QueryBuilderError, ResolvedPagination, ResolvedQueryPlan,
+    FilterGroup, FilterOperator, QueryBuilder, QueryBuilderError, ResolvedPagination,
+    ResolvedQueryPlan,
 };
 
 #[model]
@@ -120,6 +121,25 @@ fn applies_filters_and_sorts_only_through_explicit_column_mapping() {
 }
 
 #[test]
+fn a_filter_group_is_applied_as_one_condition() {
+    let builder = QueryBuilder::<Builder<User>>::new()
+        .allow_filter("status")
+        .allow_filter("id")
+        .allow_filter_group("q", FilterGroup::or(["status", "id"]));
+    let plan = builder.resolve_str("filter[q]=John").unwrap();
+
+    assert_eq!(plan.groups.len(), 1);
+    assert_eq!(plan.groups[0].members.len(), 2);
+
+    let query = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap();
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("status"));
+    assert!(debug.contains("id"));
+    assert!(debug.contains("John"));
+}
+
+#[test]
 fn an_allowed_column_without_a_mapping_is_rejected() {
     let builder = QueryBuilder::<Builder<User>>::new().allow_filter("unknown");
     let plan = builder.resolve_str("filter[unknown]=value").unwrap();
@@ -167,6 +187,7 @@ fn applies_pagination_limit_and_offset() {
 fn pagination_clamps_values_beyond_the_representable_range() {
     let plan = ResolvedQueryPlan {
         filters: Vec::new(),
+        groups: Vec::new(),
         sorts: Vec::new(),
         includes: Vec::new(),
         fields: std::collections::BTreeMap::new(),

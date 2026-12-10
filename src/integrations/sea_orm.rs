@@ -10,8 +10,8 @@ use sea_orm::{
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
-    MAX_PAGINATION_VALUE, ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode, FilterOperator,
+    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, ResolvedQueryPlan, SortDirection,
 };
 
 /// Resolves an allowlisted filter/sort/field name to a SeaORM column.
@@ -38,10 +38,36 @@ where
     for filter in &plan.filters {
         select = apply_filter(select, filter, map)?;
     }
+    for group in &plan.groups {
+        select = apply_group(select, group, map)?;
+    }
     for sort in &plan.sorts {
         select = apply_sort(select, sort, map)?;
     }
     Ok(select)
+}
+
+/// Applies a filter group as a single condition.
+///
+/// The members of an OR group are combined with `OR` and the members of an AND group with
+/// `AND`; the groups themselves are combined with `AND`.
+fn apply_group<M>(
+    select: Select<M::Entity>,
+    group: &AppliedFilterGroup<Select<M::Entity>>,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    let mut condition = match group.conjunction {
+        FilterConjunction::And => Condition::all(),
+        FilterConjunction::Or => Condition::any(),
+    };
+    for member in &group.members {
+        let expr = filter_expression(&member.field, &member.mode, &group.values, map)?;
+        condition = condition.add(expr);
+    }
+    Ok(select.filter(condition))
 }
 
 /// Applies validated filters, sorts and root fields (`fields=id,name`) to a SeaORM `Select`.
@@ -155,46 +181,68 @@ fn apply_filter<M>(
 where
     M: ColumnMap,
 {
-    match &filter.mode {
+    if let FilterMode::Custom(handler) = &filter.mode {
+        // Handler.validate() ran during resolve; apply() mutates. If apply() fails, discard select.
+        handler.apply(&mut select, &filter.field, &filter.values)?;
+        return Ok(select);
+    }
+    let expr = filter_expression(&filter.field, &filter.mode, &filter.values, map)?;
+    Ok(select.filter(expr))
+}
+
+/// Builds the condition of one filter.
+///
+/// The condition is built from an allowlisted column: the name never becomes part of an
+/// identifier, it is resolved through the [`ColumnMap`].
+fn filter_expression<M>(
+    field: &str,
+    mode: &FilterMode<Select<M::Entity>>,
+    values: &[String],
+    map: &M,
+) -> Result<Condition, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    match mode {
         FilterMode::Exact => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
-            let values: Vec<Value> = filter.values.iter().cloned().map(Value::from).collect();
+            let col = mapped_column::<M>(map, field, "filter")?;
+            let values: Vec<Value> = values.iter().cloned().map(Value::from).collect();
             let expr = match values.as_slice() {
                 [one] => col.eq(one.clone()),
                 _ => col.is_in(values),
             };
-            Ok(select.filter(expr))
+            Ok(Condition::any().add(expr))
         }
         FilterMode::Partial => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let col = mapped_column::<M>(map, field, "filter")?;
             let mut cond = Condition::any();
-            for value in &filter.values {
+            for value in values {
                 let pattern = format!("%{}%", escape_like_pattern(value));
                 cond = cond.add(like_condition(col, pattern));
             }
-            Ok(select.filter(cond))
+            Ok(cond)
         }
         FilterMode::BeginsWith => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let col = mapped_column::<M>(map, field, "filter")?;
             let mut cond = Condition::any();
-            for value in &filter.values {
+            for value in values {
                 let pattern = format!("{}%", escape_like_pattern(value));
                 cond = cond.add(like_condition(col, pattern));
             }
-            Ok(select.filter(cond))
+            Ok(cond)
         }
         FilterMode::EndsWith => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
+            let col = mapped_column::<M>(map, field, "filter")?;
             let mut cond = Condition::any();
-            for value in &filter.values {
+            for value in values {
                 let pattern = format!("%{}", escape_like_pattern(value));
                 cond = cond.add(like_condition(col, pattern));
             }
-            Ok(select.filter(cond))
+            Ok(cond)
         }
         FilterMode::Operator { operator } => {
-            let col = mapped_column::<M>(map, &filter.field, "filter")?;
-            let values: Vec<Value> = filter.values.iter().cloned().map(Value::from).collect();
+            let col = mapped_column::<M>(map, field, "filter")?;
+            let values: Vec<Value> = values.iter().cloned().map(Value::from).collect();
             let cond = match operator {
                 FilterOperator::Equal => match values.as_slice() {
                     [one] => Condition::any().add(col.eq(one.clone())),
@@ -233,13 +281,11 @@ where
                     cond
                 }
             };
-            Ok(select.filter(cond))
+            Ok(cond)
         }
-        FilterMode::Custom(handler) => {
-            // Handler.validate() ran during resolve; apply() mutates. If apply() fails, discard select.
-            handler.apply(&mut select, &filter.field, &filter.values)?;
-            Ok(select)
-        }
+        FilterMode::Custom(_) => Err(QueryBuilderError::MalformedQuery(format!(
+            "filter `{field}` uses a custom handler and cannot take part in a filter group"
+        ))),
     }
 }
 
@@ -415,7 +461,7 @@ mod tests {
     )]
 
     use super::*;
-    use crate::builder::{FilterHandler, QueryBuilder};
+    use crate::builder::{FilterGroup, FilterHandler, QueryBuilder};
     use crate::plan::ResolvedPagination;
     use crate::query_params::RawQueryParams;
     use sea_orm::{DatabaseBackend, QuerySelect, QueryTrait, entity::prelude::*};
@@ -599,6 +645,62 @@ mod tests {
         assert!(s.contains(r#""comments_exists""#), "sql: {s}");
     }
 
+    // #38
+    #[test]
+    fn an_or_group_becomes_a_parenthesised_any() {
+        let raw = RawQueryParams::parse("filter[q]=John").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_partial_filter("name")
+            .allow_partial_filter("status")
+            .allow_filter_group("q", FilterGroup::or(["name", "status"]))
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(
+            s.contains(r#"LOWER("posts"."name") LIKE LOWER('%John%')"#),
+            "sql: {s}"
+        );
+        assert!(
+            s.contains(r#"LOWER("posts"."status") LIKE LOWER('%John%')"#),
+            "sql: {s}"
+        );
+        assert!(s.contains(" OR "), "sql: {s}");
+    }
+
+    #[test]
+    fn an_and_group_becomes_a_parenthesised_all() {
+        let raw = RawQueryParams::parse("filter[q]=John").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_partial_filter("name")
+            .allow_partial_filter("status")
+            .allow_filter_group("q", FilterGroup::and(["name", "status"]))
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains(" AND "), "sql: {s}");
+        assert!(!s.contains(" OR "), "sql: {s}");
+    }
+
+    #[test]
+    fn two_groups_are_combined_with_and() {
+        let raw = RawQueryParams::parse("filter[q]=John&filter[r]=Doe").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("status")
+            .allow_filter("name")
+            .allow_filter_group("q", FilterGroup::or(["status"]))
+            .allow_filter_group("r", FilterGroup::or(["name"]))
+            .resolve(&raw)
+            .unwrap();
+        assert_eq!(plan.groups.len(), 2);
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("John"), "sql: {s}");
+        assert!(s.contains("Doe"), "sql: {s}");
+        assert!(s.contains(" AND "), "sql: {s}");
+    }
+
     #[test]
     fn applies_in_for_multiple_exact_values() {
         let raw = RawQueryParams::parse("filter[status]=active,pending").unwrap();
@@ -718,6 +820,7 @@ mod tests {
     fn apply_pagination_clamps_values_beyond_the_representable_range() {
         let plan = ResolvedQueryPlan {
             filters: Vec::new(),
+            groups: Vec::new(),
             sorts: Vec::new(),
             includes: Vec::new(),
             fields: std::collections::BTreeMap::new(),
