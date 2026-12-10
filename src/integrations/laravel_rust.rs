@@ -9,9 +9,9 @@ use laravel::http::Request;
 use crate::QueryBuilder;
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode, FilterOperator,
-    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode, ResolvedQueryPlan,
-    SortDirection, TrashedMode,
+    Aggregate, AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode,
+    FilterOperator, IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode,
+    ResolvedQueryPlan, SortDirection, TrashedMode,
 };
 
 /// Resolves the raw query string from a Laravel Rust request with the core parser and allowlists.
@@ -343,6 +343,28 @@ pub trait RelationMap<M> {
         None
     }
 
+    /// Applies an aggregate include (`include=postsSum`), or returns `None` when it is not mapped.
+    ///
+    /// The application owns the aggregate: it knows the related entity and the column it sums.
+    fn include_aggregate(
+        &self,
+        query: Builder<M>,
+        path: &IncludePath,
+        aggregate: Aggregate,
+    ) -> Option<Builder<M>> {
+        let _ = (query, path, aggregate);
+        None
+    }
+
+    /// Applies a custom include, or returns `None` when it is not mapped.
+    ///
+    /// The application decides what the include does: it receives the query and the path of the
+    /// requested include, and returns the query it wants.
+    fn include_custom(&self, query: Builder<M>, path: &IncludePath) -> Option<Builder<M>> {
+        let _ = (query, path);
+        None
+    }
+
     /// Applies a relation-scoped filter, such as `filter[posts.title]=x`.
     ///
     /// The implementation builds the condition with the typed relation (`has_where` or
@@ -431,6 +453,8 @@ where
             IncludeKind::Relation => map.include(query, include),
             IncludeKind::Count => map.include_count(query, include),
             IncludeKind::Exists => map.include_exists(query, include),
+            IncludeKind::Aggregate(aggregate) => map.include_aggregate(query, include, aggregate),
+            IncludeKind::Custom => map.include_custom(query, include),
         };
         query = mapped.ok_or_else(|| {
             QueryBuilderError::MalformedQuery(format!(

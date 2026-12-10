@@ -288,6 +288,48 @@ pub enum IncludeKind {
     Count,
     /// Check whether related rows exist.
     Exists,
+    /// Aggregate the related rows.
+    Aggregate(Aggregate),
+    /// An include the application resolves itself.
+    Custom,
+}
+
+/// The aggregate an include projects next to the root row.
+///
+/// It is the counterpart of the aggregates of spatie/laravel-query-builder: `include=postsSum`,
+/// `include=postsMax`, `include=postsMin` and `include=postsAvg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Aggregate {
+    /// The sum of the related column.
+    Sum,
+    /// The highest value of the related column.
+    Max,
+    /// The lowest value of the related column.
+    Min,
+    /// The average of the related column.
+    Avg,
+}
+
+impl Aggregate {
+    /// The suffix the client sends: `include=postsSum`.
+    pub fn request_suffix(&self) -> &'static str {
+        match self {
+            Self::Sum => "Sum",
+            Self::Max => "Max",
+            Self::Min => "Min",
+            Self::Avg => "Avg",
+        }
+    }
+
+    /// The suffix of the projected alias: `posts_sum`.
+    pub fn alias_suffix(&self) -> &'static str {
+        match self {
+            Self::Sum => "sum",
+            Self::Max => "max",
+            Self::Min => "min",
+            Self::Avg => "avg",
+        }
+    }
 }
 
 /// A validated include path, split into relation names.

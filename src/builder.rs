@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterGroupMember,
-    FilterMatchMode, FilterMode, FilterOperator, IncludeKind, IncludePath, MAX_PAGINATION_VALUE,
-    ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
+    Aggregate, AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction,
+    FilterGroupMember, FilterMatchMode, FilterMode, FilterOperator, IncludeKind, IncludePath,
+    MAX_PAGINATION_VALUE, ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
 };
 use crate::query_params::RawQueryParams;
 
@@ -515,6 +515,38 @@ impl<Ctx> QueryBuilder<Ctx> {
         self.allow_include_kind(path, IncludeKind::Exists)
     }
 
+    /// Allows a sum include, requested as `include=postsSum`.
+    ///
+    /// The sum is projected next to the root row, like `withSum` in Laravel. Only relations of the
+    /// root resource can be aggregated.
+    pub fn allow_sum_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Aggregate(Aggregate::Sum))
+    }
+
+    /// Allows a max include, requested as `include=postsMax`.
+    pub fn allow_max_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Aggregate(Aggregate::Max))
+    }
+
+    /// Allows a min include, requested as `include=postsMin`.
+    pub fn allow_min_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Aggregate(Aggregate::Min))
+    }
+
+    /// Allows an average include, requested as `include=postsAvg`.
+    pub fn allow_avg_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Aggregate(Aggregate::Avg))
+    }
+
+    /// Allows an include that the application resolves itself.
+    ///
+    /// The include is requested by its name (`include=postsTotal`) and the application decides
+    /// what it does with the query: it is the counterpart of the custom include of
+    /// spatie/laravel-query-builder.
+    pub fn allow_custom_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Custom)
+    }
+
     fn allow_include_kind(mut self, path: impl Into<String>, kind: IncludeKind) -> Self {
         let path = path.into();
         if let Ok(segments) = split_include_path(&path) {
@@ -936,10 +968,16 @@ impl<Ctx> QueryBuilder<Ctx> {
     /// A requested path matches when it is allowed as a relation, or when it ends with the
     /// `Count` or `Exists` suffix of an allowed root relation.
     fn resolve_include(&self, segments: &[String]) -> Option<IncludePath> {
-        if let Some(kinds) = self.allowed_includes.get(segments)
-            && kinds.contains(&IncludeKind::Relation)
-        {
-            return Some(IncludePath::new(segments.to_vec()));
+        if let Some(kinds) = self.allowed_includes.get(segments) {
+            if kinds.contains(&IncludeKind::Relation) {
+                return Some(IncludePath::new(segments.to_vec()));
+            }
+            if kinds.contains(&IncludeKind::Custom) {
+                return Some(IncludePath::with_kind(
+                    segments.to_vec(),
+                    IncludeKind::Custom,
+                ));
+            }
         }
 
         let (last, rest) = segments.split_last()?;
@@ -949,6 +987,10 @@ impl<Ctx> QueryBuilder<Ctx> {
         for (suffix, kind) in [
             ("Count", IncludeKind::Count),
             ("Exists", IncludeKind::Exists),
+            ("Sum", IncludeKind::Aggregate(Aggregate::Sum)),
+            ("Max", IncludeKind::Aggregate(Aggregate::Max)),
+            ("Min", IncludeKind::Aggregate(Aggregate::Min)),
+            ("Avg", IncludeKind::Aggregate(Aggregate::Avg)),
         ] {
             let Some(base) = last.strip_suffix(suffix) else {
                 continue;
@@ -1197,7 +1239,7 @@ mod tests {
     use super::*;
     use crate::error::QueryBuilderError;
     use crate::plan::{
-        FilterConjunction, FilterMatchMode, FilterMode, FilterOperator, IncludeKind,
+        Aggregate, FilterConjunction, FilterMatchMode, FilterMode, FilterOperator, IncludeKind,
         RelationFilterMode, ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
     };
     use crate::query_params::RawQueryParams;
@@ -2673,6 +2715,64 @@ mod tests {
         let mut ctx = FakeQuery::default();
         builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
         assert_eq!(ctx.calls, ["status="]);
+    }
+
+    // #46
+    #[test]
+    fn an_aggregate_include_is_resolved_with_its_kind() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_sum_include("posts")
+            .allow_max_include("comments")
+            .resolve(&params("include=postsSum,commentsMax"))
+            .unwrap();
+
+        assert_eq!(plan.includes.len(), 2);
+        assert_eq!(plan.includes[0].segments(), ["posts"]);
+        assert_eq!(
+            plan.includes[0].kind(),
+            IncludeKind::Aggregate(Aggregate::Sum)
+        );
+        assert_eq!(plan.includes[1].segments(), ["comments"]);
+        assert_eq!(
+            plan.includes[1].kind(),
+            IncludeKind::Aggregate(Aggregate::Max)
+        );
+    }
+
+    #[test]
+    fn an_unregistered_aggregate_is_a_disallowed_include() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_sum_include("posts")
+            .resolve(&params("include=postsMax"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedInclude("postsMax".into()));
+    }
+
+    // #47
+    #[test]
+    fn a_custom_include_is_resolved_with_its_kind() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_include("postsTotal")
+            .resolve(&params("include=postsTotal"))
+            .unwrap();
+
+        assert_eq!(plan.includes.len(), 1);
+        assert_eq!(plan.includes[0].segments(), ["postsTotal"]);
+        assert_eq!(plan.includes[0].kind(), IncludeKind::Custom);
+    }
+
+    #[test]
+    fn an_unknown_include_is_still_a_disallowed_include() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_include("postsTotal")
+            .resolve(&params("include=postsOther"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::DisallowedInclude("postsOther".into())
+        );
     }
 
     #[test]

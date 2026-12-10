@@ -508,6 +508,51 @@ The default stays strict: a filter that did not opt in rejects an empty value wi
 `AllowedFilter::nullable` has the same purpose, but the crate keeps the opt-in per filter
 instead of changing the behaviour of every filter.
 
+### Aggregate includes
+
+An aggregate include projects the aggregate of a relation next to the root row: `include=postsSum`,
+`include=postsMax`, `include=postsMin` and `include=postsAvg`.
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_sum_include("posts")
+    .resolve_str("include=postsSum")?;
+
+assert_eq!(plan.includes[0].segments(), ["posts"]);
+# Ok(()) }
+```
+
+The SeaORM adapter projects the aggregate with the Laravel alias (`posts_sum`, `posts_max`,
+`posts_min` and `posts_avg`). The Laravel Rust adapter hands the aggregate to the relation map,
+which applies it with the typed relations (`with_sum`, `with_max`, `with_min` and `with_avg`).
+
+The aggregate belongs to the application: it knows the related entity and the column it sums.
+
+### Custom includes
+
+An include that the application resolves itself is registered with `allow_custom_include` and
+requested by its name (`include=postsTotal`). It is the counterpart of the custom include of
+spatie/laravel-query-builder.
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_custom_include("postsTotal")
+    .resolve_str("include=postsTotal")?;
+
+assert_eq!(plan.includes[0].segments(), ["postsTotal"]);
+# Ok(()) }
+```
+
+The SeaORM adapter hands the select and the name of the include to the relation map; the Laravel
+Rust adapter hands the query and the path of the include. The requested name never becomes an
+identifier: the allowlist stays the only source of names.
+
 ## Pagination
 
 Pagination is **denied by default**: a request with `page[...]` fails until you enable it.
@@ -942,8 +987,8 @@ status of every topic is one of:
 | Nested includes | `posts.comments` also allows `posts` | Exact match | Intentional |
 | Count include | `include=postsCount` | `allow_count_include` | Covered |
 | Exists include | `include=postsExists` | `allow_exists_include` | Covered |
-| `Min`/`Max`/`Sum`/`Avg` includes | `include=postsSum` and friends | Not supported | Gap ([#46](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/46)) |
-| Custom include | `AllowedInclude::custom` | Not supported | Gap ([#47](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/47)) |
+| `Min`/`Max`/`Sum`/`Avg` includes | `include=postsSum` and friends | `allow_sum_include`, `allow_max_include`, `allow_min_include` and `allow_avg_include` | Covered |
+| Custom include | `AllowedInclude::custom` | `allow_custom_include` | Covered |
 
 ### Fields
 

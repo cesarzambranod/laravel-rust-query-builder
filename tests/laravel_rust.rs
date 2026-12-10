@@ -16,8 +16,8 @@ use laravel_rust_query_builder::integrations::laravel_rust::{
     apply_relation_filters, resolve_request,
 };
 use laravel_rust_query_builder::{
-    FilterGroup, FilterMatchMode, FilterOperator, IncludePath, QueryBuilder, QueryBuilderError,
-    RelationFilterMode, ResolvedPagination, ResolvedQueryPlan, ScopeHandler,
+    Aggregate, FilterGroup, FilterMatchMode, FilterOperator, IncludePath, QueryBuilder,
+    QueryBuilderError, RelationFilterMode, ResolvedPagination, ResolvedQueryPlan, ScopeHandler,
 };
 
 #[model]
@@ -203,6 +203,87 @@ fn a_trashed_filter_applies_the_soft_delete_column() {
 
     assert!(debug.contains("deleted_at"), "{debug}");
     assert!(debug.contains("Null"), "{debug}");
+}
+
+// #46 and #47
+struct AggregateIncludes {
+    calls: RefCell<Vec<String>>,
+}
+
+impl RelationMap<User> for AggregateIncludes {
+    fn include(&self, query: Builder<User>, _path: &IncludePath) -> Option<Builder<User>> {
+        Some(query)
+    }
+
+    fn include_aggregate(
+        &self,
+        query: Builder<User>,
+        path: &IncludePath,
+        aggregate: Aggregate,
+    ) -> Option<Builder<User>> {
+        let name = match aggregate {
+            Aggregate::Sum => "sum",
+            Aggregate::Max => "max",
+            Aggregate::Min => "min",
+            Aggregate::Avg => "avg",
+        };
+        self.calls
+            .borrow_mut()
+            .push(format!("{}:{name}", path.segments().join(".")));
+        Some(query)
+    }
+
+    fn include_custom(&self, query: Builder<User>, path: &IncludePath) -> Option<Builder<User>> {
+        self.calls
+            .borrow_mut()
+            .push(format!("custom:{}", path.segments().join(".")));
+        Some(query)
+    }
+}
+
+#[test]
+fn an_aggregate_include_is_handed_to_the_application() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_sum_include("posts");
+    let plan = builder.resolve_str("include=postsSum").unwrap();
+
+    let map = AggregateIncludes {
+        calls: RefCell::new(Vec::new()),
+    };
+    let _ = apply_includes(User::query(), &plan, &map).unwrap();
+
+    assert_eq!(map.calls.borrow().as_slice(), ["posts:sum"]);
+}
+
+#[test]
+fn a_custom_include_is_handed_to_the_application() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_custom_include("postsTotal");
+    let plan = builder.resolve_str("include=postsTotal").unwrap();
+
+    let map = AggregateIncludes {
+        calls: RefCell::new(Vec::new()),
+    };
+    let _ = apply_includes(User::query(), &plan, &map).unwrap();
+
+    assert_eq!(map.calls.borrow().as_slice(), ["custom:postsTotal"]);
+}
+
+#[test]
+fn an_include_without_a_mapping_is_rejected() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_sum_include("posts");
+    let plan = builder.resolve_str("include=postsSum").unwrap();
+
+    let err = apply_includes(User::query(), &plan, &UnmappedRelations)
+        .err()
+        .unwrap();
+    assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+}
+
+struct UnmappedRelations;
+
+impl RelationMap<User> for UnmappedRelations {
+    fn include(&self, _query: Builder<User>, _path: &IncludePath) -> Option<Builder<User>> {
+        None
+    }
 }
 
 #[test]

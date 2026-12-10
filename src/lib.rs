@@ -15,8 +15,8 @@ pub mod query_params;
 pub use builder::{FilterGroup, FilterHandler, QueryBuilder, ScopeHandler, SortHandler};
 pub use error::QueryBuilderError;
 pub use plan::{
-    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterGroupMember,
-    FilterMatchMode, FilterMode, FilterOperator, IncludeKind, IncludePath, RelationFilterMode,
-    ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
+    Aggregate, AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction,
+    FilterGroupMember, FilterMatchMode, FilterMode, FilterOperator, IncludeKind, IncludePath,
+    RelationFilterMode, ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
 };
 pub use query_params::{PageRequest, ParseOptions, RawQueryParams};
