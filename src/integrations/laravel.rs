@@ -63,4 +63,18 @@ mod tests {
         assert_eq!(plan.filters[0].field, "status");
         assert_eq!(plan.sorts[0].field, "id");
     }
+
+    #[test]
+    fn parses_extracted_pairs_into_raw_params() {
+        let params = params_from_pairs(vec![
+            ("filter[status]".to_string(), "active".to_string()),
+            ("sort".to_string(), "-id".to_string()),
+        ])
+        .unwrap();
+
+        let status = params.filters.get("status").unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0], "active");
+        assert_eq!(params.sorts, ["-id"]);
+    }
 }

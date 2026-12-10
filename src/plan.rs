@@ -450,4 +450,38 @@ mod tests {
             &["id".to_string(), "name".to_string()]
         );
     }
+
+    #[test]
+    fn include_path_carries_its_kind() {
+        let relation = IncludePath::new(vec!["posts".into()]);
+        assert_eq!(relation.segments(), ["posts"]);
+        assert_eq!(relation.kind(), IncludeKind::Relation);
+
+        let count = IncludePath::with_kind(vec!["comments".into()], IncludeKind::Count);
+        assert_eq!(count.segments(), ["comments"]);
+        assert_eq!(count.kind(), IncludeKind::Count);
+    }
+
+    #[test]
+    fn filter_mode_clone_keeps_the_mode() {
+        assert!(matches!(
+            FilterMode::<FakeQuery>::Exact.clone(),
+            FilterMode::Exact
+        ));
+        assert!(matches!(
+            FilterMode::<FakeQuery>::Partial.clone(),
+            FilterMode::Partial
+        ));
+        assert!(matches!(
+            FilterMode::<FakeQuery>::Operator {
+                operator: FilterOperator::NotEqual
+            }
+            .clone(),
+            FilterMode::Operator { operator } if operator == FilterOperator::NotEqual
+        ));
+        assert!(matches!(
+            FilterMode::<FakeQuery>::Custom(Arc::new(RecordFilter)).clone(),
+            FilterMode::Custom(_)
+        ));
+    }
 }

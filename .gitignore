@@ -35,6 +35,7 @@ specs/
 
 # graphify knowledge graph output
 graphify-out/
+.graphifyignore
 
 # engram local project memory config
 .engram/

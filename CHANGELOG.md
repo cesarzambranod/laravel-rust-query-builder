@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.1 - 2026-12-09
+
+### Changed
+
+- The `README.md` is now a task-oriented guide: quick start, filters and `LIKE` matching,
+  pagination, includes (relations, counts and exists), the HTTP/SeaORM/Laravel Rust integrations
+  and the mapping of `QueryBuilderError` to HTTP status codes. The broken Markdown blocks of the
+  previous README were fixed and every core example is now a compiled doctest.
+
 ## 0.6.0 - 2026-12-09
 
 ### Added
