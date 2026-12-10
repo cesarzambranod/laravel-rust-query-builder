@@ -229,7 +229,7 @@ impl RawQueryParams {
                     )));
                 }
             };
-            let parsed = parse_page_value(&name, value)?;
+            let parsed = parse_page_value(&name, value, &options.page)?;
             let page = self.page.get_or_insert_with(PageRequest::default);
             let slot = if is_number {
                 &mut page.number
@@ -300,12 +300,16 @@ fn bracket_prefix(name: &str) -> String {
     format!("{name}[")
 }
 
-fn parse_page_value(name: &str, value: &str) -> Result<usize, QueryBuilderError> {
+/// Parses a `page[...]` value.
+///
+/// `parameter` is the name of the page parameter, so the error names the parameter the client
+/// actually sent (`page[size]` or `p[size]`).
+fn parse_page_value(name: &str, value: &str, parameter: &str) -> Result<usize, QueryBuilderError> {
     let value = value.trim();
     match value.parse::<usize>() {
         Ok(parsed) if parsed > 0 => Ok(parsed),
         _ => Err(QueryBuilderError::InvalidPaginationValue {
-            parameter: format!("page[{name}]"),
+            parameter: format!("{parameter}[{name}]"),
             value: value.to_owned(),
             reason: "must be a positive integer".into(),
         }),
@@ -674,6 +678,19 @@ mod tests {
                 ),
                 "expected InvalidPaginationValue for {input}"
             );
+        }
+    }
+
+    // The pagination error names the configured parameter, not always `page`.
+    #[test]
+    fn the_pagination_error_names_the_configured_page_parameter() {
+        let options = ParseOptions::default().with_page("p");
+        let err = RawQueryParams::parse_with("p[size]=0", &options).unwrap_err();
+        match err {
+            QueryBuilderError::InvalidPaginationValue { parameter, .. } => {
+                assert_eq!(parameter, "p[size]");
+            }
+            other => panic!("unexpected error: {other:?}"),
         }
     }
 
