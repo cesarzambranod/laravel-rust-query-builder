@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::builder::{FilterHandler, SortHandler};
+use crate::builder::{FilterHandler, ScopeHandler, SortHandler};
 use crate::error::QueryBuilderError;
 
 /// The direction of a sort.
@@ -77,25 +77,77 @@ pub enum FilterMode<Ctx> {
     },
     /// A handler validates the values and applies the filter itself.
     Custom(Arc<dyn FilterHandler<Ctx>>),
+    /// A scope: the application builds the condition with the values it receives.
+    Scope {
+        /// The handler that builds the scope.
+        handler: Arc<dyn ScopeHandler<Ctx>>,
+        /// The matching the scope applies to the values.
+        match_mode: FilterMatchMode,
+    },
+    /// A soft-delete filter: the value the client sent decides the mode.
+    Trashed(TrashedMode),
 }
 
-/// The mode of a relation-scoped filter.
+/// The rows a soft-delete filter keeps.
 ///
-/// It mirrors the column-based filter modes of the core, minus the custom handler: a custom
-/// handler mutates the root query and cannot be applied to a related entity.
+/// It is the counterpart of the values spatie/laravel-query-builder's `AllowedFilter::trashed`
+/// understands: `with` keeps the deleted rows too, `only` keeps only them and `without` keeps
+/// only the rows that are not deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelationFilterMode {
-    /// The values match the related column exactly.
+pub enum TrashedMode {
+    /// Only the rows that are not deleted.
+    Without,
+    /// The rows that are deleted and the rows that are not.
+    With,
+    /// Only the rows that are deleted.
+    Only,
+}
+
+impl<Ctx> FilterMode<Ctx> {
+    /// The matching of the filter, when it is a column-based one.
+    ///
+    /// A custom filter and a scope build their condition themselves, so they have no matching of
+    /// their own: the scope carries the matching the application registered it with.
+    pub fn match_mode(&self) -> Option<FilterMatchMode> {
+        match self {
+            Self::Exact => Some(FilterMatchMode::Exact),
+            Self::Partial => Some(FilterMatchMode::Partial),
+            Self::BeginsWith => Some(FilterMatchMode::BeginsWith),
+            Self::EndsWith => Some(FilterMatchMode::EndsWith),
+            Self::Operator { operator } => Some(FilterMatchMode::Operator(*operator)),
+            Self::Custom(_) | Self::Scope { .. } | Self::Trashed(_) => None,
+        }
+    }
+
+    /// Whether the mode carries a handler that builds the condition itself.
+    pub fn has_handler(&self) -> bool {
+        matches!(self, Self::Custom(_) | Self::Scope { .. })
+    }
+}
+
+/// How a filter matches its values, without a handler.
+///
+/// It is the set of matchings a column-based filter can have: the matching a scope receives and
+/// the matching a relation-scoped filter is applied with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMatchMode {
+    /// The values match the column exactly.
     Exact,
-    /// The values match the related column partially.
+    /// The values match the column partially.
     Partial,
-    /// The values match the beginning of the related column.
+    /// The values match the beginning of the column.
     BeginsWith,
-    /// The values match the end of the related column.
+    /// The values match the end of the column.
     EndsWith,
     /// The values are compared with an explicit comparison operator.
     Operator(FilterOperator),
 }
+
+/// The mode of a relation-scoped filter.
+///
+/// It mirrors the column-based filter modes of the core, minus the handlers: a handler mutates
+/// the root query and cannot be applied to a related entity.
+pub type RelationFilterMode = FilterMatchMode;
 
 /// A filter that passed the allowlist.
 pub struct AppliedFilter<Ctx> {
@@ -141,6 +193,14 @@ impl<Ctx> AppliedFilter<Ctx> {
                 "filter `{}` uses a custom handler and cannot be scoped to a relation",
                 self.field
             ))),
+            FilterMode::Scope { .. } => Err(QueryBuilderError::MalformedQuery(format!(
+                "filter `{}` uses a scope handler and cannot be scoped to a relation",
+                self.field
+            ))),
+            FilterMode::Trashed(_) => Err(QueryBuilderError::MalformedQuery(format!(
+                "filter `{}` is a soft-delete filter and cannot be scoped to a relation",
+                self.field
+            ))),
         }
     }
 
@@ -155,7 +215,9 @@ impl<Ctx> AppliedFilter<Ctx> {
             FilterMode::Partial
             | FilterMode::BeginsWith
             | FilterMode::EndsWith
-            | FilterMode::Custom(_) => None,
+            | FilterMode::Custom(_)
+            | FilterMode::Scope { .. }
+            | FilterMode::Trashed(_) => None,
         }
     }
 }
@@ -226,6 +288,48 @@ pub enum IncludeKind {
     Count,
     /// Check whether related rows exist.
     Exists,
+    /// Aggregate the related rows.
+    Aggregate(Aggregate),
+    /// An include the application resolves itself.
+    Custom,
+}
+
+/// The aggregate an include projects next to the root row.
+///
+/// It is the counterpart of the aggregates of spatie/laravel-query-builder: `include=postsSum`,
+/// `include=postsMax`, `include=postsMin` and `include=postsAvg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Aggregate {
+    /// The sum of the related column.
+    Sum,
+    /// The highest value of the related column.
+    Max,
+    /// The lowest value of the related column.
+    Min,
+    /// The average of the related column.
+    Avg,
+}
+
+impl Aggregate {
+    /// The suffix the client sends: `include=postsSum`.
+    pub fn request_suffix(&self) -> &'static str {
+        match self {
+            Self::Sum => "Sum",
+            Self::Max => "Max",
+            Self::Min => "Min",
+            Self::Avg => "Avg",
+        }
+    }
+
+    /// The suffix of the projected alias: `posts_sum`.
+    pub fn alias_suffix(&self) -> &'static str {
+        match self {
+            Self::Sum => "sum",
+            Self::Max => "max",
+            Self::Min => "min",
+            Self::Avg => "avg",
+        }
+    }
 }
 
 /// A validated include path, split into relation names.

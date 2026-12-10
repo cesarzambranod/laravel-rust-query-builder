@@ -392,6 +392,167 @@ assert_eq!(plan.filters[0].values, ["acme"]);
 # Ok(()) }
 ```
 
+### Scope filters
+
+A scope filter hands the values the client sent to the application, which builds the condition. It
+is the counterpart of spatie/laravel-query-builder's `AllowedFilter::scope`: the scope is
+registered under a name and the handler decides what the values mean.
+
+```rust
+use laravel_rust_query_builder::{FilterMatchMode, QueryBuilder, QueryBuilderError, ScopeHandler};
+
+struct Popular;
+
+impl ScopeHandler<()> for Popular {
+    fn apply(
+        &self,
+        _ctx: &mut (),
+        _field: &str,
+        values: &[String],
+        _mode: FilterMatchMode,
+    ) -> Result<(), QueryBuilderError> {
+        // The application builds the condition with the values it received.
+        Ok(())
+    }
+}
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_scope_filter("popular", Popular)
+    .resolve_str("filter[popular]=active")?;
+
+assert_eq!(plan.filters[0].values, ["active"]);
+# Ok(()) }
+```
+
+The handler receives the values **and** the matching of the filter, so one handler can serve an
+exact and a partial scope: register the matching with `allow_partial_filter` (or another
+matching mode) and the handler receives `FilterMatchMode::Partial`. Registering a matching keeps
+the handler; registering a custom filter replaces the scope.
+
+The scope is applied by the adapters like a custom filter. It cannot be scoped to a relation nor
+be a member of a filter group: both are a `MalformedQuery`, because the scope builds the
+condition of the root resource itself.
+
+### Soft-delete filters
+
+A soft-delete filter chooses the deleted rows: `filter[trashed]=with` keeps the deleted rows and
+the rows that are not, `only` keeps only the deleted ones and `without` keeps only the rows that
+are not deleted. It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::trashed`.
+
+```rust
+use laravel_rust_query_builder::{FilterMode, QueryBuilder, TrashedMode};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_trashed_filter("trashed")
+    .resolve_str("filter[trashed]=only")?;
+
+let FilterMode::Trashed(mode) = plan.filters[0].mode else {
+    return Err("the filter is not a soft-delete filter".into());
+};
+assert_eq!(mode, TrashedMode::Only);
+# Ok(()) }
+```
+
+The value is validated during the resolution: an unknown value is an `InvalidFilterValue`, and so
+is a filter with several values. Spatie falls back to the not-deleted rows for an unknown value;
+the crate rejects it.
+
+The application owns the soft-delete column: the adapters ask the column map for it
+(`trashed_column`), and a map without one rejects the filter instead of running the query without
+it.
+
+### Filter aliases
+
+A filter can be registered under a public name and resolved to an internal one: the client sends
+the public name and the integration maps the internal one. It is the counterpart of the internal
+name of spatie/laravel-query-builder.
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_filter_with_alias("q", "search")
+    .resolve_str("filter[q]=hello")?;
+
+// The plan carries the internal name: the column map maps it.
+assert_eq!(plan.filters[0].field, "search");
+# Ok(()) }
+```
+
+The public name stays the only thing the client can send: a name that is not registered is a
+`DisallowedFilter`. Registering a matching mode after the alias keeps it.
+
+### Nullable filters
+
+A filter that accepts an empty value opts in explicitly: `allow_nullable_filter` registers it, and
+the empty value reaches the plan and the handler like any other value, so the application decides
+what it means (a null column, an empty string, nothing at all).
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_nullable_filter("name")
+    .resolve_str("filter[name]=")?;
+
+assert_eq!(plan.filters[0].values, [""]);
+# Ok(()) }
+```
+
+The default stays strict: a filter that did not opt in rejects an empty value with a
+`MalformedQuery`, because an empty value is never interpreted as "no filter". Spatie's
+`AllowedFilter::nullable` has the same purpose, but the crate keeps the opt-in per filter
+instead of changing the behaviour of every filter.
+
+### Aggregate includes
+
+An aggregate include projects the aggregate of a relation next to the root row: `include=postsSum`,
+`include=postsMax`, `include=postsMin` and `include=postsAvg`.
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_sum_include("posts")
+    .resolve_str("include=postsSum")?;
+
+assert_eq!(plan.includes[0].segments(), ["posts"]);
+# Ok(()) }
+```
+
+The SeaORM adapter projects the aggregate with the Laravel alias (`posts_sum`, `posts_max`,
+`posts_min` and `posts_avg`). The Laravel Rust adapter hands the aggregate to the relation map,
+which applies it with the typed relations (`with_sum`, `with_max`, `with_min` and `with_avg`).
+
+The aggregate belongs to the application: it knows the related entity and the column it sums.
+
+### Custom includes
+
+An include that the application resolves itself is registered with `allow_custom_include` and
+requested by its name (`include=postsTotal`). It is the counterpart of the custom include of
+spatie/laravel-query-builder.
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_custom_include("postsTotal")
+    .resolve_str("include=postsTotal")?;
+
+assert_eq!(plan.includes[0].segments(), ["postsTotal"]);
+# Ok(()) }
+```
+
+The SeaORM adapter hands the select and the name of the include to the relation map; the Laravel
+Rust adapter hands the query and the path of the include. The requested name never becomes an
+identifier: the allowlist stays the only source of names.
+
 ## Pagination
 
 Pagination is **denied by default**: a request with `page[...]` fails until you enable it.
@@ -802,10 +963,10 @@ status of every topic is one of:
 | Ignored values | `AllowedFilter::ignore` | `allow_filter_ignoring` | Covered |
 | Group of filters | `AllowedFilter::groupOr` / `groupAnd` | `allow_filter_group` with `FilterGroup::or` / `and` | Covered |
 | Filter of a relation | `whereHas` over the relation | `allow_relation_filter("posts.title")` and `apply_relation_filters` | Covered |
-| `scope` filter | `AllowedFilter::scope` | Not supported | Gap ([#42](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/42)) |
-| `trashed` filter | `AllowedFilter::trashed` | Not supported | Gap ([#43](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/43)) |
-| Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | Not supported | Gap ([#44](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/44)) |
-| `nullable` filter | `AllowedFilter::nullable` | Not supported | Gap ([#45](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/45)) |
+| `scope` filter | `AllowedFilter::scope` | `allow_scope_filter`, with the handler that builds the condition | Covered |
+| `trashed` filter | `AllowedFilter::trashed` | `allow_trashed_filter`, with the soft-delete column of the column map | Covered |
+| Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | `allow_filter_with_alias`, and the plan carries the internal name | Covered |
+| `nullable` filter | `AllowedFilter::nullable` | `allow_nullable_filter`, with the strict default of the crate | Covered |
 | Required filter | Not available | `allow_required_filter`, with the `MissingRequiredFilter` error | Own extension |
 
 ### Sorts
@@ -826,8 +987,8 @@ status of every topic is one of:
 | Nested includes | `posts.comments` also allows `posts` | Exact match | Intentional |
 | Count include | `include=postsCount` | `allow_count_include` | Covered |
 | Exists include | `include=postsExists` | `allow_exists_include` | Covered |
-| `Min`/`Max`/`Sum`/`Avg` includes | `include=postsSum` and friends | Not supported | Gap ([#46](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/46)) |
-| Custom include | `AllowedInclude::custom` | Not supported | Gap ([#47](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/47)) |
+| `Min`/`Max`/`Sum`/`Avg` includes | `include=postsSum` and friends | `allow_sum_include`, `allow_max_include`, `allow_min_include` and `allow_avg_include` | Covered |
+| Custom include | `AllowedInclude::custom` | `allow_custom_include` | Covered |
 
 ### Fields
 
@@ -943,6 +1104,9 @@ assert_eq!(ctx.calls, ["age=21"]);
 If a handler implements only `apply()` and fails half-way, the context may be partially mutated:
 discard it.
 
+A filter whose condition the application builds **under a name** is a scope filter: see
+[Scope filters](#scope-filters).
+
 ## Behavior notes
 
 These are the intentional differences against spatie/laravel-query-builder and the edge cases worth
@@ -950,8 +1114,9 @@ knowing before you wire this into a public API.
 
 - Unknown filters, sorts, includes and fields are rejected with typed errors, never ignored.
 - The default filter registration is **exact**, not partial.
-- Empty lists are malformed: `sort=`, `filter[status]=`, `include=` and `fields[posts]=` are
-  errors.
+- Empty lists are malformed: `sort=`, `include=` and `fields[posts]=` are errors. An empty
+  filter value (`filter[status]=`) is an error too, unless the filter was registered with
+  `allow_nullable_filter`.
 - Malformed bracket syntax is rejected: `filter=status`, `filter[a][b]=x`, `sort[name]=asc`.
 - Include paths cannot contain empty segments: `posts..comments`, `.posts` and `posts.` are
   malformed.

@@ -10,9 +10,9 @@ use sea_orm::{
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode, FilterOperator,
-    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode, ResolvedQueryPlan,
-    SortDirection,
+    Aggregate, AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode,
+    FilterOperator, IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode,
+    ResolvedQueryPlan, SortDirection, TrashedMode,
 };
 
 /// Resolves an allowlisted filter/sort/field name to a SeaORM column.
@@ -22,6 +22,14 @@ pub trait ColumnMap {
 
     /// Returns the column for `name`, or `None` if the name is not mapped.
     fn column(&self, name: &str) -> Option<<Self::Entity as EntityTrait>::Column>;
+
+    /// The column that marks a row as deleted, when the entity has soft deletes.
+    ///
+    /// It is the column the soft-delete filter compares, `deleted_at` in the usual convention.
+    /// The default is `None`: an entity without soft deletes has no trashed filter.
+    fn trashed_column(&self) -> Option<<Self::Entity as EntityTrait>::Column> {
+        None
+    }
 }
 
 /// Applies validated filters and sorts to a SeaORM `Select`.
@@ -182,6 +190,30 @@ pub trait RelationMap {
 
     /// The subquery that is true when `relation` has rows for each root row.
     fn exists_subquery(&self, relation: &str) -> Option<SelectStatement>;
+
+    /// The subquery that aggregates the related rows of `relation` for each root row.
+    ///
+    /// The application owns the aggregate: it knows the related entity, the column and the
+    /// correlation with the root row. The crate projects the subquery with the Laravel alias
+    /// (`posts_sum`, `posts_max`, `posts_min` and `posts_avg`).
+    fn aggregate_subquery(&self, relation: &str, aggregate: Aggregate) -> Option<SelectStatement> {
+        let _ = (relation, aggregate);
+        None
+    }
+
+    /// Applies a custom include to the select.
+    ///
+    /// The application decides what the include does: it receives the select and the name of the
+    /// requested include, and returns the select it wants. Return `None` when the include is not
+    /// mapped.
+    fn custom_include<E: EntityTrait>(
+        &self,
+        select: Select<E>,
+        relation: &str,
+    ) -> Option<Select<E>> {
+        let _ = (select, relation);
+        None
+    }
 }
 
 /// Applies the count and exists includes of the plan as projected columns.
@@ -223,6 +255,25 @@ where
                 })?;
                 let alias = format!("{relation}_exists");
                 select = select.column_as(Expr::exists(subquery), alias.as_str());
+            }
+            IncludeKind::Aggregate(aggregate) => {
+                let subquery = map.aggregate_subquery(relation, aggregate).ok_or_else(|| {
+                    QueryBuilderError::MalformedQuery(format!(
+                        "no SeaORM {} mapping for `{relation}`",
+                        aggregate.alias_suffix()
+                    ))
+                })?;
+                let expr =
+                    SimpleExpr::SubQuery(None, Box::new(subquery.into_sub_query_statement()));
+                let alias = format!("{relation}_{}", aggregate.alias_suffix());
+                select = select.column_as(expr, alias.as_str());
+            }
+            IncludeKind::Custom => {
+                select = map.custom_include(select, relation).ok_or_else(|| {
+                    QueryBuilderError::MalformedQuery(format!(
+                        "no SeaORM custom include mapping for `{relation}`"
+                    ))
+                })?;
             }
         }
     }
@@ -363,8 +414,53 @@ where
         handler.apply(&mut select, &filter.field, &filter.values)?;
         return Ok(select);
     }
+    if let FilterMode::Trashed(mode) = &filter.mode {
+        return apply_trashed(select, *mode, map);
+    }
+    if let FilterMode::Scope {
+        handler,
+        match_mode,
+    } = &filter.mode
+    {
+        // The scope builds its own condition. If apply() fails, discard select.
+        handler.apply(&mut select, &filter.field, &filter.values, *match_mode)?;
+        return Ok(select);
+    }
     let expr = filter_expression(&filter.field, &filter.mode, &filter.values, map)?;
     Ok(select.filter(expr))
+}
+
+/// Applies the mode of a soft-delete filter.
+///
+/// The soft-delete column comes from the map: the crate does not know how the entity marks a
+/// deleted row.
+fn apply_trashed<M>(
+    select: Select<M::Entity>,
+    mode: TrashedMode,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    let expr = match mode {
+        // The deleted rows and the rows that are not are both kept: no condition.
+        TrashedMode::With => return Ok(select),
+        TrashedMode::Without | TrashedMode::Only => {
+            let column = map.trashed_column().ok_or_else(|| {
+                QueryBuilderError::MalformedQuery(
+                    "the soft-delete filter needs a soft delete column in the column map"
+                        .to_string(),
+                )
+            })?;
+            let expr = Expr::col(column);
+            if mode == TrashedMode::Without {
+                expr.is_null()
+            } else {
+                expr.is_not_null()
+            }
+        }
+    };
+    Ok(select.filter(Condition::all().add(expr)))
 }
 
 /// Builds the condition of one filter.
@@ -460,6 +556,12 @@ where
             };
             Ok(cond)
         }
+        FilterMode::Trashed(_) => Err(QueryBuilderError::MalformedQuery(format!(
+            "filter `{field}` is a soft-delete filter and cannot be applied as a condition"
+        ))),
+        FilterMode::Scope { .. } => Err(QueryBuilderError::MalformedQuery(format!(
+            "filter `{field}` uses a scope handler and cannot be applied as a condition"
+        ))),
         FilterMode::Custom(_) => Err(QueryBuilderError::MalformedQuery(format!(
             "filter `{field}` uses a custom handler and cannot take part in a filter group"
         ))),
@@ -638,8 +740,8 @@ mod tests {
     )]
 
     use super::*;
-    use crate::builder::{FilterGroup, FilterHandler, QueryBuilder};
-    use crate::plan::ResolvedPagination;
+    use crate::builder::{FilterGroup, FilterHandler, QueryBuilder, ScopeHandler};
+    use crate::plan::{Aggregate, FilterMatchMode, ResolvedPagination};
     use crate::query_params::RawQueryParams;
     use sea_orm::{DatabaseBackend, QuerySelect, QueryTrait, entity::prelude::*};
 
@@ -651,6 +753,7 @@ mod tests {
         pub status: String,
         pub name: String,
         pub author_id: i32,
+        pub deleted_at: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -669,6 +772,23 @@ mod tests {
                 "author" => Some(Column::AuthorId),
                 _ => None,
             }
+        }
+    }
+
+    struct TrashedMap;
+    impl ColumnMap for TrashedMap {
+        type Entity = Entity;
+        fn column(&self, name: &str) -> Option<Column> {
+            match name {
+                "status" => Some(Column::Status),
+                "name" => Some(Column::Name),
+                "id" => Some(Column::Id),
+                _ => None,
+            }
+        }
+
+        fn trashed_column(&self) -> Option<Column> {
+            Some(Column::DeletedAt)
         }
     }
 
@@ -806,6 +926,109 @@ mod tests {
                 _ => None,
             }
         }
+    }
+
+    // #46 and #47
+    struct AggregateRelations;
+
+    impl RelationMap for AggregateRelations {
+        fn count_subquery(&self, relation: &str) -> Option<SelectStatement> {
+            let _ = relation;
+            None
+        }
+
+        fn exists_subquery(&self, relation: &str) -> Option<SelectStatement> {
+            let _ = relation;
+            None
+        }
+
+        fn aggregate_subquery(
+            &self,
+            relation: &str,
+            aggregate: Aggregate,
+        ) -> Option<SelectStatement> {
+            if relation != "comments" {
+                return None;
+            }
+            let column = Expr::col(Column::Id.as_column_ref());
+            let expr = match aggregate {
+                Aggregate::Sum => Expr::expr(Func::sum(column)),
+                Aggregate::Max => Expr::expr(Func::max(column)),
+                Aggregate::Min => Expr::expr(Func::min(column)),
+                Aggregate::Avg => Expr::expr(Func::avg(Expr::col(Column::Id.as_column_ref()))),
+            };
+            Some(
+                Entity::find()
+                    .select_only()
+                    .column_as(expr, "value")
+                    .into_query(),
+            )
+        }
+
+        fn custom_include<E: EntityTrait>(
+            &self,
+            select: Select<E>,
+            relation: &str,
+        ) -> Option<Select<E>> {
+            if relation != "postsTotal" {
+                return None;
+            }
+            Some(select.column_as(Expr::val(1), "posts_total"))
+        }
+    }
+
+    #[test]
+    fn an_aggregate_include_is_projected_with_the_laravel_alias() {
+        let raw = RawQueryParams::parse("include=commentsSum,commentsMax").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_sum_include("comments")
+            .allow_max_include("comments")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_includes(Entity::find(), &plan, &AggregateRelations).unwrap());
+        assert!(s.contains("comments_sum"), "sql: {s}");
+        assert!(s.contains("comments_max"), "sql: {s}");
+    }
+
+    #[test]
+    fn an_aggregate_without_a_mapping_is_rejected() {
+        let raw = RawQueryParams::parse("include=commentsSum").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_sum_include("comments")
+            .resolve(&raw)
+            .unwrap();
+
+        let err = apply_includes(Entity::find(), &plan, &Relations)
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_custom_include_is_handed_to_the_application() {
+        let raw = RawQueryParams::parse("include=postsTotal").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_custom_include("postsTotal")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_includes(Entity::find(), &plan, &AggregateRelations).unwrap());
+        assert!(s.contains("posts_total"), "sql: {s}");
+    }
+
+    #[test]
+    fn a_custom_include_without_a_mapping_is_rejected() {
+        let raw = RawQueryParams::parse("include=postsTotal").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_custom_include("postsTotal")
+            .resolve(&raw)
+            .unwrap();
+
+        let err = apply_includes(Entity::find(), &plan, &Relations)
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
     }
 
     #[test]
@@ -1042,6 +1265,103 @@ mod tests {
 
         let err = relation_fields(&plan, "comments").err().unwrap();
         assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    // #42
+    #[test]
+    fn a_scope_filter_is_applied_by_the_adapter() {
+        struct Popular;
+        impl ScopeHandler<Select<Entity>> for Popular {
+            fn apply(
+                &self,
+                ctx: &mut Select<Entity>,
+                field: &str,
+                values: &[String],
+                mode: FilterMatchMode,
+            ) -> Result<(), QueryBuilderError> {
+                let column = match field {
+                    "popular" => Column::Status,
+                    _ => return Err(QueryBuilderError::DisallowedFilter(field.into())),
+                };
+                let value = values.first().cloned().unwrap_or_default();
+                let condition = match mode {
+                    FilterMatchMode::Exact => column.eq(value),
+                    FilterMatchMode::Partial => column.contains(value),
+                    _ => column.eq(value),
+                };
+                *ctx = ctx.clone().filter(condition);
+                Ok(())
+            }
+        }
+
+        let raw = RawQueryParams::parse("filter[popular]=active").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_scope_filter("popular", Popular)
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
+    }
+
+    // #43
+    #[test]
+    fn a_trashed_filter_applies_the_soft_delete_column() {
+        let raw = RawQueryParams::parse("filter[trashed]=only").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &TrashedMap).unwrap());
+        assert!(s.contains("\"deleted_at\" IS NOT NULL"), "sql: {s}");
+
+        let raw = RawQueryParams::parse("filter[trashed]=without").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &TrashedMap).unwrap());
+        assert!(s.contains("\"deleted_at\" IS NULL"), "sql: {s}");
+    }
+
+    #[test]
+    fn a_trashed_filter_without_a_soft_delete_column_is_rejected() {
+        let raw = RawQueryParams::parse("filter[trashed]=only").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&raw)
+            .unwrap();
+
+        let err = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    // #44
+    #[test]
+    fn an_aliased_filter_is_mapped_with_the_internal_name() {
+        struct InternalMap;
+        impl ColumnMap for InternalMap {
+            type Entity = Entity;
+            fn column(&self, name: &str) -> Option<Column> {
+                match name {
+                    "search" => Some(Column::Status),
+                    _ => None,
+                }
+            }
+        }
+
+        let raw = RawQueryParams::parse("filter[q]=active").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter_with_alias("q", "search")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &InternalMap).unwrap());
+        assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
     }
 
     #[test]

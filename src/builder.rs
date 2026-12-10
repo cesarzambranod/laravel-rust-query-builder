@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterGroupMember,
-    FilterMode, FilterOperator, IncludeKind, IncludePath, MAX_PAGINATION_VALUE, ResolvedPagination,
-    ResolvedQueryPlan, SortDirection,
+    Aggregate, AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction,
+    FilterGroupMember, FilterMatchMode, FilterMode, FilterOperator, IncludeKind, IncludePath,
+    MAX_PAGINATION_VALUE, ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
 };
 use crate::query_params::RawQueryParams;
 
@@ -25,6 +25,32 @@ pub trait FilterHandler<Ctx>: Send + Sync {
     /// Applies the filter named `field` with the raw `values` from the query string.
     fn apply(&self, ctx: &mut Ctx, field: &str, values: &[String])
     -> Result<(), QueryBuilderError>;
+}
+
+/// A filter whose condition the application builds.
+///
+/// It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::scope`: the
+/// application registers the scope under a name and the handler decides what the values mean.
+/// The handler receives the matching of the filter, so one handler can serve an exact and a
+/// partial scope.
+///
+/// The handler never receives a client-supplied name: the name is the one the application
+/// registered.
+pub trait ScopeHandler<Ctx>: Send + Sync {
+    /// Validates raw values before plan application. Default: accept.
+    fn validate(&self, _field: &str, _values: &[String]) -> Result<(), QueryBuilderError> {
+        Ok(())
+    }
+
+    /// Applies the scope named `field` with the raw `values` from the query string and the
+    /// matching the filter was registered with.
+    fn apply(
+        &self,
+        ctx: &mut Ctx,
+        field: &str,
+        values: &[String],
+        mode: FilterMatchMode,
+    ) -> Result<(), QueryBuilderError>;
 }
 
 /// Applies one sort to `Ctx`.
@@ -50,6 +76,10 @@ struct AllowedFilter<Ctx> {
     required: bool,
     /// Whether the filter is scoped to the relation its name carries.
     relation_scoped: bool,
+    /// The internal name of the filter: the name the integration maps.
+    alias: Option<String>,
+    /// Whether the filter accepts an empty value.
+    nullable: bool,
 }
 
 impl<Ctx> AllowedFilter<Ctx> {
@@ -61,6 +91,8 @@ impl<Ctx> AllowedFilter<Ctx> {
             delimiter: None,
             required: false,
             relation_scoped: false,
+            alias: None,
+            nullable: false,
         }
     }
 }
@@ -119,6 +151,10 @@ impl FilterGroup {
 
 /// The filters and the filter groups that a request resolves to.
 type ResolvedFilters<Ctx> = (Vec<AppliedFilter<Ctx>>, Vec<AppliedFilterGroup<Ctx>>);
+
+/// One resolved filter: the relation it is scoped to, its values and the mode it is applied
+/// with.
+type ResolvedFilter<Ctx> = (Option<Vec<String>>, Vec<String>, FilterMode<Ctx>);
 
 /// A group registered in the allowlist.
 struct AllowedFilterGroup {
@@ -212,12 +248,64 @@ impl<Ctx> QueryBuilder<Ctx> {
         self
     }
 
+    /// Allows a filter whose condition the application builds.
+    ///
+    /// It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::scope`: the
+    /// handler receives the values the client sent and the matching of the filter, and decides
+    /// what they mean. The name never becomes an identifier.
+    ///
+    /// Registering a matching mode after the scope keeps the handler: the matching only says how
+    /// the values are matched. Registering a custom filter replaces the scope.
+    pub fn allow_scope_filter(
+        mut self,
+        name: impl Into<String>,
+        handler: impl ScopeHandler<Ctx> + 'static,
+    ) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        let match_mode = entry.mode.match_mode().unwrap_or(FilterMatchMode::Exact);
+        entry.mode = FilterMode::Scope {
+            handler: Arc::new(handler),
+            match_mode,
+        };
+        self
+    }
+
+    /// Allows a filter that selects the deleted rows, the rows that are not deleted, or both.
+    ///
+    /// It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::trashed`: the value
+    /// the client sent decides the mode (`with`, `only` or `without`), and the application applies
+    /// it to its soft deletes through the column map.
+    ///
+    /// The value is validated during the resolution: an unknown value is an
+    /// `InvalidFilterValue`, not a silent fallback to the default.
+    pub fn allow_trashed_filter(mut self, name: impl Into<String>) -> Self {
+        self.set_mode(name.into(), FilterMode::Trashed(TrashedMode::Without));
+        self
+    }
+
     /// Sets the mode of a filter, keeping its default, ignored values and delimiter.
     fn set_mode(&mut self, name: String, mode: FilterMode<Ctx>) {
         let entry = self
             .allowed_filters
             .entry(name)
             .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        // A scope keeps its handler when the matching changes: the matching only says how the
+        // values are matched, and the scope builds the condition.
+        let scope = match &entry.mode {
+            FilterMode::Scope { handler, .. } => Some(Arc::clone(handler)),
+            _ => None,
+        };
+        if let (Some(handler), Some(match_mode)) = (scope, mode.match_mode()) {
+            entry.mode = FilterMode::Scope {
+                handler,
+                match_mode,
+            };
+            return;
+        }
         entry.mode = mode;
     }
 
@@ -327,6 +415,46 @@ impl<Ctx> QueryBuilder<Ctx> {
         self
     }
 
+    /// Allows a filter with an internal name.
+    ///
+    /// The client sends the public name and the integration maps the internal one: the public
+    /// name stays the only thing the client can send, and the plan carries the internal name.
+    ///
+    /// It is the counterpart of the internal name of spatie/laravel-query-builder. Registering a
+    /// matching mode afterwards keeps the alias.
+    pub fn allow_filter_with_alias(
+        mut self,
+        public: impl Into<String>,
+        internal: impl Into<String>,
+    ) -> Self {
+        let public = public.into();
+        let entry = self
+            .allowed_filters
+            .entry(public)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.alias = Some(internal.into());
+        self
+    }
+
+    /// Allows a filter that accepts an empty value.
+    ///
+    /// The empty value reaches the plan and the handler like any other value, so the application
+    /// decides what it means (a null column, an empty string, nothing at all). A filter that does
+    /// not opt in rejects an empty value with a `MalformedQuery`: an empty value is never
+    /// interpreted as "no filter".
+    ///
+    /// It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::nullable`, with the
+    /// strict default of the crate.
+    pub fn allow_nullable_filter(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.nullable = true;
+        self
+    }
+
     /// Allows a filter that is scoped to a relation.
     ///
     /// The filter keeps the root rows that have a related row matching the values: the name
@@ -385,6 +513,38 @@ impl<Ctx> QueryBuilder<Ctx> {
     /// of the root resource can be checked.
     pub fn allow_exists_include(self, path: impl Into<String>) -> Self {
         self.allow_include_kind(path, IncludeKind::Exists)
+    }
+
+    /// Allows a sum include, requested as `include=postsSum`.
+    ///
+    /// The sum is projected next to the root row, like `withSum` in Laravel. Only relations of the
+    /// root resource can be aggregated.
+    pub fn allow_sum_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Aggregate(Aggregate::Sum))
+    }
+
+    /// Allows a max include, requested as `include=postsMax`.
+    pub fn allow_max_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Aggregate(Aggregate::Max))
+    }
+
+    /// Allows a min include, requested as `include=postsMin`.
+    pub fn allow_min_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Aggregate(Aggregate::Min))
+    }
+
+    /// Allows an average include, requested as `include=postsAvg`.
+    pub fn allow_avg_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Aggregate(Aggregate::Avg))
+    }
+
+    /// Allows an include that the application resolves itself.
+    ///
+    /// The include is requested by its name (`include=postsTotal`) and the application decides
+    /// what it does with the query: it is the counterpart of the custom include of
+    /// spatie/laravel-query-builder.
+    pub fn allow_custom_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Custom)
     }
 
     fn allow_include_kind(mut self, path: impl Into<String>, kind: IncludeKind) -> Self {
@@ -511,8 +671,17 @@ impl<Ctx> QueryBuilder<Ctx> {
         plan: &ResolvedQueryPlan<Ctx>,
     ) -> Result<(), QueryBuilderError> {
         for filter in &plan.filters {
-            if let FilterMode::Custom(handler) = &filter.mode {
-                handler.apply(ctx, &filter.field, &filter.values)?;
+            match &filter.mode {
+                FilterMode::Custom(handler) => {
+                    handler.apply(ctx, &filter.field, &filter.values)?;
+                }
+                FilterMode::Scope {
+                    handler,
+                    match_mode,
+                } => {
+                    handler.apply(ctx, &filter.field, &filter.values, *match_mode)?;
+                }
+                _ => {}
             }
         }
         for sort in &plan.sorts {
@@ -527,7 +696,7 @@ impl<Ctx> QueryBuilder<Ctx> {
         &self,
         params: &RawQueryParams,
     ) -> Result<ResolvedFilters<Ctx>, QueryBuilderError> {
-        let mut resolved: BTreeMap<String, (Option<Vec<String>>, Vec<String>)> = BTreeMap::new();
+        let mut resolved: BTreeMap<String, ResolvedFilter<Ctx>> = BTreeMap::new();
         let mut groups: Vec<AppliedFilterGroup<Ctx>> = Vec::new();
 
         for (name, values) in &params.filters {
@@ -548,6 +717,16 @@ impl<Ctx> QueryBuilder<Ctx> {
             let delimiter = allowed.delimiter.or(self.value_delimiter);
             let mut effective: Vec<String> = Vec::new();
             for raw in values {
+                if raw.is_empty() {
+                    // An empty value is only accepted by a nullable filter (#45).
+                    if !allowed.nullable {
+                        return Err(QueryBuilderError::MalformedQuery(format!(
+                            "`{name}` must not be empty"
+                        )));
+                    }
+                    effective.push(String::new());
+                    continue;
+                }
                 effective.extend(split_values(raw, delimiter, name)?);
             }
             effective.retain(|value| !allowed.ignored.iter().any(|ignored| ignored == value));
@@ -557,11 +736,14 @@ impl<Ctx> QueryBuilder<Ctx> {
                 }
                 continue;
             }
-            if let FilterMode::Custom(handler) = &allowed.mode {
-                handler.validate(name, &effective)?;
+            match &allowed.mode {
+                FilterMode::Custom(handler) => handler.validate(name, &effective)?,
+                FilterMode::Scope { handler, .. } => handler.validate(name, &effective)?,
+                _ => {}
             }
             let relation = self.filter_scope(name, allowed)?;
-            resolved.insert(name.clone(), (relation, effective));
+            let mode = self.filter_mode(name, allowed, &effective)?;
+            resolved.insert(name.clone(), (relation, effective, mode));
         }
 
         for (name, allowed) in &self.allowed_filters {
@@ -577,20 +759,29 @@ impl<Ctx> QueryBuilder<Ctx> {
             let Some(default) = &allowed.default else {
                 continue;
             };
-            if let FilterMode::Custom(handler) = &allowed.mode {
-                handler.validate(name, std::slice::from_ref(default))?;
+            match &allowed.mode {
+                FilterMode::Custom(handler) => {
+                    handler.validate(name, std::slice::from_ref(default))?
+                }
+                FilterMode::Scope { handler, .. } => {
+                    handler.validate(name, std::slice::from_ref(default))?;
+                }
+                _ => {}
             }
             let relation = self.filter_scope(name, allowed)?;
-            resolved.insert(name.clone(), (relation, vec![default.clone()]));
+            let mode = self.filter_mode(name, allowed, std::slice::from_ref(default))?;
+            resolved.insert(name.clone(), (relation, vec![default.clone()], mode));
         }
 
         let mut out = Vec::with_capacity(resolved.len());
-        for (field, (relation, values)) in resolved {
-            let mode = self
+        for (field, (relation, values, mode)) in resolved {
+            // The plan carries the internal name: the integration maps it without knowing the
+            // public one (#44).
+            let field = self
                 .allowed_filters
                 .get(&field)
-                .map(|allowed| allowed.mode.clone())
-                .unwrap_or(FilterMode::Exact);
+                .and_then(|allowed| allowed.alias.clone())
+                .unwrap_or(field);
             out.push(AppliedFilter {
                 field,
                 relation,
@@ -599,6 +790,22 @@ impl<Ctx> QueryBuilder<Ctx> {
             });
         }
         Ok((out, groups))
+    }
+
+    /// The mode the filter is applied with.
+    ///
+    /// The mode of a soft-delete filter comes from the value the client sent, so it is resolved
+    /// here instead of being taken from the allowlist.
+    fn filter_mode(
+        &self,
+        name: &str,
+        allowed: &AllowedFilter<Ctx>,
+        values: &[String],
+    ) -> Result<FilterMode<Ctx>, QueryBuilderError> {
+        match &allowed.mode {
+            FilterMode::Trashed(_) => Ok(FilterMode::Trashed(resolve_trashed_mode(name, values)?)),
+            other => Ok(other.clone()),
+        }
     }
 
     /// The relation a filter is scoped to, when it was registered as a relation filter.
@@ -617,10 +824,23 @@ impl<Ctx> QueryBuilder<Ctx> {
                 "the relation filter `{name}` must carry a relation path"
             )));
         };
-        if matches!(allowed.mode, FilterMode::Custom(_)) {
-            return Err(QueryBuilderError::MalformedQuery(format!(
-                "filter `{name}` uses a custom handler and cannot be scoped to a relation"
-            )));
+        match &allowed.mode {
+            FilterMode::Custom(_) => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{name}` uses a custom handler and cannot be scoped to a relation"
+                )));
+            }
+            FilterMode::Scope { .. } => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{name}` uses a scope handler and cannot be scoped to a relation"
+                )));
+            }
+            FilterMode::Trashed(_) => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{name}` is a soft-delete filter and cannot be scoped to a relation"
+                )));
+            }
+            _ => {}
         }
         Ok(Some(relation))
     }
@@ -652,13 +872,27 @@ impl<Ctx> QueryBuilder<Ctx> {
                     "filter group `{name}` cannot use the relation filter `{member}`"
                 )));
             }
-            if matches!(allowed.mode, FilterMode::Custom(_)) {
-                return Err(QueryBuilderError::MalformedQuery(format!(
-                    "filter group `{name}` cannot use the custom filter `{member}`"
-                )));
+            match &allowed.mode {
+                FilterMode::Custom(_) => {
+                    return Err(QueryBuilderError::MalformedQuery(format!(
+                        "filter group `{name}` cannot use the custom filter `{member}`"
+                    )));
+                }
+                FilterMode::Scope { .. } => {
+                    return Err(QueryBuilderError::MalformedQuery(format!(
+                        "filter group `{name}` cannot use the scope filter `{member}`"
+                    )));
+                }
+                FilterMode::Trashed(_) => {
+                    return Err(QueryBuilderError::MalformedQuery(format!(
+                        "filter group `{name}` cannot use the soft-delete filter `{member}`"
+                    )));
+                }
+                _ => {}
             }
             members.push(FilterGroupMember {
-                field: member.clone(),
+                // The group carries the internal name of the member (#44).
+                field: allowed.alias.clone().unwrap_or_else(|| member.clone()),
                 mode: allowed.mode.clone(),
             });
         }
@@ -734,10 +968,16 @@ impl<Ctx> QueryBuilder<Ctx> {
     /// A requested path matches when it is allowed as a relation, or when it ends with the
     /// `Count` or `Exists` suffix of an allowed root relation.
     fn resolve_include(&self, segments: &[String]) -> Option<IncludePath> {
-        if let Some(kinds) = self.allowed_includes.get(segments)
-            && kinds.contains(&IncludeKind::Relation)
-        {
-            return Some(IncludePath::new(segments.to_vec()));
+        if let Some(kinds) = self.allowed_includes.get(segments) {
+            if kinds.contains(&IncludeKind::Relation) {
+                return Some(IncludePath::new(segments.to_vec()));
+            }
+            if kinds.contains(&IncludeKind::Custom) {
+                return Some(IncludePath::with_kind(
+                    segments.to_vec(),
+                    IncludeKind::Custom,
+                ));
+            }
         }
 
         let (last, rest) = segments.split_last()?;
@@ -747,6 +987,10 @@ impl<Ctx> QueryBuilder<Ctx> {
         for (suffix, kind) in [
             ("Count", IncludeKind::Count),
             ("Exists", IncludeKind::Exists),
+            ("Sum", IncludeKind::Aggregate(Aggregate::Sum)),
+            ("Max", IncludeKind::Aggregate(Aggregate::Max)),
+            ("Min", IncludeKind::Aggregate(Aggregate::Min)),
+            ("Avg", IncludeKind::Aggregate(Aggregate::Avg)),
         ] {
             let Some(base) = last.strip_suffix(suffix) else {
                 continue;
@@ -883,6 +1127,14 @@ impl<Ctx> Clone for FilterMode<Ctx> {
                 operator: *operator,
             },
             Self::Custom(handler) => Self::Custom(Arc::clone(handler)),
+            Self::Scope {
+                handler,
+                match_mode,
+            } => Self::Scope {
+                handler: Arc::clone(handler),
+                match_mode: *match_mode,
+            },
+            Self::Trashed(mode) => Self::Trashed(*mode),
         }
     }
 }
@@ -910,6 +1162,31 @@ fn filter_relation(name: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(segments)
+}
+
+/// Resolves the mode of a soft-delete filter from the values the client sent.
+///
+/// The values are `with`, `only` and `without`: they decide whether the deleted rows are kept,
+/// are the only ones, or are excluded. Any other value is rejected instead of falling back to a
+/// default.
+fn resolve_trashed_mode(name: &str, values: &[String]) -> Result<TrashedMode, QueryBuilderError> {
+    let [value] = values else {
+        return Err(QueryBuilderError::InvalidFilterValue {
+            filter: name.to_owned(),
+            value: values.join(","),
+            reason: "a soft-delete filter takes a single value: with, only or without".to_owned(),
+        });
+    };
+    match value.as_str() {
+        "with" => Ok(TrashedMode::With),
+        "only" => Ok(TrashedMode::Only),
+        "without" => Ok(TrashedMode::Without),
+        _ => Err(QueryBuilderError::InvalidFilterValue {
+            filter: name.to_owned(),
+            value: value.clone(),
+            reason: "expected `with`, `only` or `without`".to_owned(),
+        }),
+    }
 }
 
 /// Splits the raw value of a filter with its delimiter.
@@ -962,8 +1239,8 @@ mod tests {
     use super::*;
     use crate::error::QueryBuilderError;
     use crate::plan::{
-        FilterConjunction, FilterMode, FilterOperator, IncludeKind, RelationFilterMode,
-        ResolvedPagination, SortDirection,
+        Aggregate, FilterConjunction, FilterMatchMode, FilterMode, FilterOperator, IncludeKind,
+        RelationFilterMode, ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
     };
     use crate::query_params::RawQueryParams;
 
@@ -2141,5 +2418,373 @@ mod tests {
             .unwrap();
         assert_eq!(plan.filters[0].values, ["a", "b"]);
         assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+    }
+
+    // #42
+    struct Scope;
+    impl ScopeHandler<FakeQuery> for Scope {
+        fn apply(
+            &self,
+            ctx: &mut FakeQuery,
+            field: &str,
+            values: &[String],
+            mode: FilterMatchMode,
+        ) -> Result<(), QueryBuilderError> {
+            ctx.calls.push(format!(
+                "{field}:{}:{}",
+                values.join(","),
+                match mode {
+                    FilterMatchMode::Exact => "exact",
+                    FilterMatchMode::Partial => "partial",
+                    FilterMatchMode::BeginsWith => "begins",
+                    FilterMatchMode::EndsWith => "ends",
+                    FilterMatchMode::Operator(_) => "operator",
+                }
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_scope_filter_receives_the_values_the_client_sent() {
+        let builder = QueryBuilder::<FakeQuery>::new().allow_scope_filter("popular", Scope);
+        let plan = builder.resolve(&params("filter[popular]=a,b")).unwrap();
+
+        assert_eq!(plan.filters[0].field, "popular");
+        assert_eq!(plan.filters[0].values, ["a", "b"]);
+
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["popular:a,b:exact"]);
+    }
+
+    #[test]
+    fn a_scope_filter_receives_the_matching_mode() {
+        let builder = QueryBuilder::<FakeQuery>::new()
+            .allow_scope_filter("popular", Scope)
+            .allow_partial_filter("popular");
+        let plan = builder.resolve(&params("filter[popular]=a")).unwrap();
+
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["popular:a:partial"]);
+    }
+
+    #[test]
+    fn a_scope_filter_keeps_the_matching_mode_it_was_registered_with() {
+        let builder = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("popular")
+            .allow_scope_filter("popular", Scope);
+        let plan = builder.resolve(&params("filter[popular]=a")).unwrap();
+
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["popular:a:partial"]);
+    }
+
+    #[test]
+    fn a_scope_filter_validates_the_values_during_resolve() {
+        struct Validated;
+        impl ScopeHandler<FakeQuery> for Validated {
+            fn validate(&self, field: &str, values: &[String]) -> Result<(), QueryBuilderError> {
+                if values.iter().any(|value| value == "bad") {
+                    return Err(QueryBuilderError::InvalidFilterValue {
+                        filter: field.to_owned(),
+                        value: "bad".into(),
+                        reason: "nope".into(),
+                    });
+                }
+                Ok(())
+            }
+            fn apply(
+                &self,
+                _ctx: &mut FakeQuery,
+                _field: &str,
+                _values: &[String],
+                _mode: FilterMatchMode,
+            ) -> Result<(), QueryBuilderError> {
+                Ok(())
+            }
+        }
+
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_scope_filter("popular", Validated)
+            .resolve(&params("filter[popular]=bad"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+    }
+
+    #[test]
+    fn a_scope_filter_of_a_relation_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_scope_filter("posts.title", Scope)
+            .allow_relation_filter("posts.title")
+            .resolve(&params("filter[posts.title]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_scope_filter_cannot_be_a_group_member() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_scope_filter("popular", Scope)
+            .allow_filter_group("q", FilterGroup::or(["popular"]))
+            .resolve(&params("filter[q]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    // #43
+    fn trashed_mode(plan: &ResolvedQueryPlan<FakeQuery>) -> Option<TrashedMode> {
+        match plan.filters.first()?.mode {
+            FilterMode::Trashed(mode) => Some(mode),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_trashed_filter_resolves_the_mode_the_client_sent() {
+        for (value, expected) in [
+            ("with", TrashedMode::With),
+            ("only", TrashedMode::Only),
+            ("without", TrashedMode::Without),
+        ] {
+            let plan = QueryBuilder::<FakeQuery>::new()
+                .allow_trashed_filter("trashed")
+                .resolve(&params(&format!("filter[trashed]={value}")))
+                .unwrap();
+
+            assert_eq!(trashed_mode(&plan), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_trashed_filter_rejects_an_unknown_value() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&params("filter[trashed]=maybe"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+    }
+
+    #[test]
+    fn a_trashed_filter_rejects_several_values() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&params("filter[trashed]=with,only"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+    }
+
+    #[test]
+    fn a_trashed_filter_that_is_absent_is_not_applied() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&params(""))
+            .unwrap();
+
+        assert!(plan.filters.is_empty());
+    }
+
+    #[test]
+    fn a_trashed_filter_of_a_relation_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("posts.trashed")
+            .allow_relation_filter("posts.trashed")
+            .resolve(&params("filter[posts.trashed]=with"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_trashed_filter_cannot_be_a_group_member() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("trashed")
+            .allow_filter_group("q", FilterGroup::or(["trashed"]))
+            .resolve(&params("filter[q]=with"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    // #44
+    #[test]
+    fn a_filter_with_an_alias_resolves_to_the_internal_name() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_alias("q", "search")
+            .resolve(&params("filter[q]=x"))
+            .unwrap();
+
+        assert_eq!(plan.filters[0].field, "search");
+        assert_eq!(plan.filters[0].values, ["x"]);
+    }
+
+    #[test]
+    fn an_unknown_public_name_is_still_a_disallowed_filter() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_alias("q", "search")
+            .resolve(&params("filter[unknown]=x"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedFilter("unknown".into()));
+    }
+
+    #[test]
+    fn the_alias_survives_a_later_mode_registration() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_alias("q", "search")
+            .allow_partial_filter("q")
+            .resolve(&params("filter[q]=x"))
+            .unwrap();
+
+        assert_eq!(plan.filters[0].field, "search");
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+    }
+
+    #[test]
+    fn a_group_member_with_an_alias_uses_the_internal_name() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_alias("q", "search")
+            .allow_filter_group("g", FilterGroup::or(["q"]))
+            .resolve(&params("filter[g]=x"))
+            .unwrap();
+
+        assert_eq!(plan.groups[0].members[0].field, "search");
+    }
+
+    // #45
+    #[test]
+    fn a_filter_that_is_not_nullable_rejects_an_empty_value() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[status]="))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_nullable_filter_accepts_an_empty_value() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_nullable_filter("status")
+            .resolve(&params("filter[status]="))
+            .unwrap();
+
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].values, [""]);
+    }
+
+    #[test]
+    fn a_nullable_filter_keeps_the_flag_when_the_mode_changes() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_nullable_filter("status")
+            .allow_partial_filter("status")
+            .resolve(&params("filter[status]="))
+            .unwrap();
+
+        assert_eq!(plan.filters[0].values, [""]);
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+    }
+
+    #[test]
+    fn a_nullable_filter_reaches_the_handler() {
+        struct Handler;
+        impl FilterHandler<FakeQuery> for Handler {
+            fn apply(
+                &self,
+                ctx: &mut FakeQuery,
+                field: &str,
+                values: &[String],
+            ) -> Result<(), QueryBuilderError> {
+                ctx.calls.push(format!("{field}={}", values.join(",")));
+                Ok(())
+            }
+        }
+
+        let builder = QueryBuilder::<FakeQuery>::new()
+            .allow_nullable_filter("status")
+            .allow_custom_filter("status", Handler);
+        let plan = builder.resolve(&params("filter[status]=")).unwrap();
+
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["status="]);
+    }
+
+    // #46
+    #[test]
+    fn an_aggregate_include_is_resolved_with_its_kind() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_sum_include("posts")
+            .allow_max_include("comments")
+            .resolve(&params("include=postsSum,commentsMax"))
+            .unwrap();
+
+        assert_eq!(plan.includes.len(), 2);
+        assert_eq!(plan.includes[0].segments(), ["posts"]);
+        assert_eq!(
+            plan.includes[0].kind(),
+            IncludeKind::Aggregate(Aggregate::Sum)
+        );
+        assert_eq!(plan.includes[1].segments(), ["comments"]);
+        assert_eq!(
+            plan.includes[1].kind(),
+            IncludeKind::Aggregate(Aggregate::Max)
+        );
+    }
+
+    #[test]
+    fn an_unregistered_aggregate_is_a_disallowed_include() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_sum_include("posts")
+            .resolve(&params("include=postsMax"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedInclude("postsMax".into()));
+    }
+
+    // #47
+    #[test]
+    fn a_custom_include_is_resolved_with_its_kind() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_include("postsTotal")
+            .resolve(&params("include=postsTotal"))
+            .unwrap();
+
+        assert_eq!(plan.includes.len(), 1);
+        assert_eq!(plan.includes[0].segments(), ["postsTotal"]);
+        assert_eq!(plan.includes[0].kind(), IncludeKind::Custom);
+    }
+
+    #[test]
+    fn an_unknown_include_is_still_a_disallowed_include() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_custom_include("postsTotal")
+            .resolve(&params("include=postsOther"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::DisallowedInclude("postsOther".into())
+        );
+    }
+
+    #[test]
+    fn a_relation_filter_with_an_alias_keeps_the_relation_path() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_relation_filter("posts.title")
+            .allow_filter_with_alias("posts.title", "post_title")
+            .resolve(&params("filter[posts.title]=x"))
+            .unwrap();
+
+        let relation = plan.filters[0].relation.as_ref().unwrap();
+        assert_eq!(relation, &["posts"]);
+        assert_eq!(plan.filters[0].field, "post_title");
     }
 }
