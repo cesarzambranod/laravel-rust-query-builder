@@ -101,6 +101,10 @@ impl ColumnMap<User> for UserColumns {
             _ => None,
         }
     }
+
+    fn trashed_column(&self) -> Option<Expr> {
+        Some(col("deleted_at"))
+    }
 }
 
 #[test]
@@ -186,6 +190,19 @@ fn a_scope_filter_is_applied_by_the_adapter() {
 
     assert!(debug.contains("status"), "{debug}");
     assert!(debug.contains("active"), "{debug}");
+}
+
+// #43
+#[test]
+fn a_trashed_filter_applies_the_soft_delete_column() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_trashed_filter("trashed");
+    let plan = builder.resolve_str("filter[trashed]=only").unwrap();
+
+    let query = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap();
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("deleted_at"), "{debug}");
+    assert!(debug.contains("Null"), "{debug}");
 }
 
 #[test]

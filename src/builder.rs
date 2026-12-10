@@ -7,7 +7,7 @@ use crate::error::QueryBuilderError;
 use crate::plan::{
     AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterGroupMember,
     FilterMatchMode, FilterMode, FilterOperator, IncludeKind, IncludePath, MAX_PAGINATION_VALUE,
-    ResolvedPagination, ResolvedQueryPlan, SortDirection,
+    ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
 };
 use crate::query_params::RawQueryParams;
 
@@ -146,6 +146,10 @@ impl FilterGroup {
 /// The filters and the filter groups that a request resolves to.
 type ResolvedFilters<Ctx> = (Vec<AppliedFilter<Ctx>>, Vec<AppliedFilterGroup<Ctx>>);
 
+/// One resolved filter: the relation it is scoped to, its values and the mode it is applied
+/// with.
+type ResolvedFilter<Ctx> = (Option<Vec<String>>, Vec<String>, FilterMode<Ctx>);
+
 /// A group registered in the allowlist.
 struct AllowedFilterGroup {
     conjunction: FilterConjunction,
@@ -261,6 +265,19 @@ impl<Ctx> QueryBuilder<Ctx> {
             handler: Arc::new(handler),
             match_mode,
         };
+        self
+    }
+
+    /// Allows a filter that selects the deleted rows, the rows that are not deleted, or both.
+    ///
+    /// It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::trashed`: the value
+    /// the client sent decides the mode (`with`, `only` or `without`), and the application applies
+    /// it to its soft deletes through the column map.
+    ///
+    /// The value is validated during the resolution: an unknown value is an
+    /// `InvalidFilterValue`, not a silent fallback to the default.
+    pub fn allow_trashed_filter(mut self, name: impl Into<String>) -> Self {
+        self.set_mode(name.into(), FilterMode::Trashed(TrashedMode::Without));
         self
     }
 
@@ -601,7 +618,7 @@ impl<Ctx> QueryBuilder<Ctx> {
         &self,
         params: &RawQueryParams,
     ) -> Result<ResolvedFilters<Ctx>, QueryBuilderError> {
-        let mut resolved: BTreeMap<String, (Option<Vec<String>>, Vec<String>)> = BTreeMap::new();
+        let mut resolved: BTreeMap<String, ResolvedFilter<Ctx>> = BTreeMap::new();
         let mut groups: Vec<AppliedFilterGroup<Ctx>> = Vec::new();
 
         for (name, values) in &params.filters {
@@ -637,7 +654,8 @@ impl<Ctx> QueryBuilder<Ctx> {
                 _ => {}
             }
             let relation = self.filter_scope(name, allowed)?;
-            resolved.insert(name.clone(), (relation, effective));
+            let mode = self.filter_mode(name, allowed, &effective)?;
+            resolved.insert(name.clone(), (relation, effective, mode));
         }
 
         for (name, allowed) in &self.allowed_filters {
@@ -663,16 +681,12 @@ impl<Ctx> QueryBuilder<Ctx> {
                 _ => {}
             }
             let relation = self.filter_scope(name, allowed)?;
-            resolved.insert(name.clone(), (relation, vec![default.clone()]));
+            let mode = self.filter_mode(name, allowed, std::slice::from_ref(default))?;
+            resolved.insert(name.clone(), (relation, vec![default.clone()], mode));
         }
 
         let mut out = Vec::with_capacity(resolved.len());
-        for (field, (relation, values)) in resolved {
-            let mode = self
-                .allowed_filters
-                .get(&field)
-                .map(|allowed| allowed.mode.clone())
-                .unwrap_or(FilterMode::Exact);
+        for (field, (relation, values, mode)) in resolved {
             out.push(AppliedFilter {
                 field,
                 relation,
@@ -681,6 +695,22 @@ impl<Ctx> QueryBuilder<Ctx> {
             });
         }
         Ok((out, groups))
+    }
+
+    /// The mode the filter is applied with.
+    ///
+    /// The mode of a soft-delete filter comes from the value the client sent, so it is resolved
+    /// here instead of being taken from the allowlist.
+    fn filter_mode(
+        &self,
+        name: &str,
+        allowed: &AllowedFilter<Ctx>,
+        values: &[String],
+    ) -> Result<FilterMode<Ctx>, QueryBuilderError> {
+        match &allowed.mode {
+            FilterMode::Trashed(_) => Ok(FilterMode::Trashed(resolve_trashed_mode(name, values)?)),
+            other => Ok(other.clone()),
+        }
     }
 
     /// The relation a filter is scoped to, when it was registered as a relation filter.
@@ -708,6 +738,11 @@ impl<Ctx> QueryBuilder<Ctx> {
             FilterMode::Scope { .. } => {
                 return Err(QueryBuilderError::MalformedQuery(format!(
                     "filter `{name}` uses a scope handler and cannot be scoped to a relation"
+                )));
+            }
+            FilterMode::Trashed(_) => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{name}` is a soft-delete filter and cannot be scoped to a relation"
                 )));
             }
             _ => {}
@@ -751,6 +786,11 @@ impl<Ctx> QueryBuilder<Ctx> {
                 FilterMode::Scope { .. } => {
                     return Err(QueryBuilderError::MalformedQuery(format!(
                         "filter group `{name}` cannot use the scope filter `{member}`"
+                    )));
+                }
+                FilterMode::Trashed(_) => {
+                    return Err(QueryBuilderError::MalformedQuery(format!(
+                        "filter group `{name}` cannot use the soft-delete filter `{member}`"
                     )));
                 }
                 _ => {}
@@ -988,6 +1028,7 @@ impl<Ctx> Clone for FilterMode<Ctx> {
                 handler: Arc::clone(handler),
                 match_mode: *match_mode,
             },
+            Self::Trashed(mode) => Self::Trashed(*mode),
         }
     }
 }
@@ -1015,6 +1056,31 @@ fn filter_relation(name: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(segments)
+}
+
+/// Resolves the mode of a soft-delete filter from the values the client sent.
+///
+/// The values are `with`, `only` and `without`: they decide whether the deleted rows are kept,
+/// are the only ones, or are excluded. Any other value is rejected instead of falling back to a
+/// default.
+fn resolve_trashed_mode(name: &str, values: &[String]) -> Result<TrashedMode, QueryBuilderError> {
+    let [value] = values else {
+        return Err(QueryBuilderError::InvalidFilterValue {
+            filter: name.to_owned(),
+            value: values.join(","),
+            reason: "a soft-delete filter takes a single value: with, only or without".to_owned(),
+        });
+    };
+    match value.as_str() {
+        "with" => Ok(TrashedMode::With),
+        "only" => Ok(TrashedMode::Only),
+        "without" => Ok(TrashedMode::Without),
+        _ => Err(QueryBuilderError::InvalidFilterValue {
+            filter: name.to_owned(),
+            value: value.clone(),
+            reason: "expected `with`, `only` or `without`".to_owned(),
+        }),
+    }
 }
 
 /// Splits the raw value of a filter with its delimiter.
@@ -1068,7 +1134,7 @@ mod tests {
     use crate::error::QueryBuilderError;
     use crate::plan::{
         FilterConjunction, FilterMatchMode, FilterMode, FilterOperator, IncludeKind,
-        RelationFilterMode, ResolvedPagination, SortDirection,
+        RelationFilterMode, ResolvedPagination, ResolvedQueryPlan, SortDirection, TrashedMode,
     };
     use crate::query_params::RawQueryParams;
 
@@ -2360,6 +2426,82 @@ mod tests {
             .allow_scope_filter("popular", Scope)
             .allow_filter_group("q", FilterGroup::or(["popular"]))
             .resolve(&params("filter[q]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    // #43
+    fn trashed_mode(plan: &ResolvedQueryPlan<FakeQuery>) -> Option<TrashedMode> {
+        match plan.filters.first()?.mode {
+            FilterMode::Trashed(mode) => Some(mode),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_trashed_filter_resolves_the_mode_the_client_sent() {
+        for (value, expected) in [
+            ("with", TrashedMode::With),
+            ("only", TrashedMode::Only),
+            ("without", TrashedMode::Without),
+        ] {
+            let plan = QueryBuilder::<FakeQuery>::new()
+                .allow_trashed_filter("trashed")
+                .resolve(&params(&format!("filter[trashed]={value}")))
+                .unwrap();
+
+            assert_eq!(trashed_mode(&plan), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_trashed_filter_rejects_an_unknown_value() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&params("filter[trashed]=maybe"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+    }
+
+    #[test]
+    fn a_trashed_filter_rejects_several_values() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&params("filter[trashed]=with,only"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::InvalidFilterValue { .. }));
+    }
+
+    #[test]
+    fn a_trashed_filter_that_is_absent_is_not_applied() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("trashed")
+            .resolve(&params(""))
+            .unwrap();
+
+        assert!(plan.filters.is_empty());
+    }
+
+    #[test]
+    fn a_trashed_filter_of_a_relation_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("posts.trashed")
+            .allow_relation_filter("posts.trashed")
+            .resolve(&params("filter[posts.trashed]=with"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_trashed_filter_cannot_be_a_group_member() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_trashed_filter("trashed")
+            .allow_filter_group("q", FilterGroup::or(["trashed"]))
+            .resolve(&params("filter[q]=with"))
             .err()
             .unwrap();
         assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));

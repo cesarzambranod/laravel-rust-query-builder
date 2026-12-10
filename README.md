@@ -434,6 +434,35 @@ The scope is applied by the adapters like a custom filter. It cannot be scoped t
 be a member of a filter group: both are a `MalformedQuery`, because the scope builds the
 condition of the root resource itself.
 
+### Soft-delete filters
+
+A soft-delete filter chooses the deleted rows: `filter[trashed]=with` keeps the deleted rows and
+the rows that are not, `only` keeps only the deleted ones and `without` keeps only the rows that
+are not deleted. It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::trashed`.
+
+```rust
+use laravel_rust_query_builder::{FilterMode, QueryBuilder, TrashedMode};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_trashed_filter("trashed")
+    .resolve_str("filter[trashed]=only")?;
+
+let FilterMode::Trashed(mode) = plan.filters[0].mode else {
+    return Err("the filter is not a soft-delete filter".into());
+};
+assert_eq!(mode, TrashedMode::Only);
+# Ok(()) }
+```
+
+The value is validated during the resolution: an unknown value is an `InvalidFilterValue`, and so
+is a filter with several values. Spatie falls back to the not-deleted rows for an unknown value;
+the crate rejects it.
+
+The application owns the soft-delete column: the adapters ask the column map for it
+(`trashed_column`), and a map without one rejects the filter instead of running the query without
+it.
+
 ## Pagination
 
 Pagination is **denied by default**: a request with `page[...]` fails until you enable it.
@@ -845,7 +874,7 @@ status of every topic is one of:
 | Group of filters | `AllowedFilter::groupOr` / `groupAnd` | `allow_filter_group` with `FilterGroup::or` / `and` | Covered |
 | Filter of a relation | `whereHas` over the relation | `allow_relation_filter("posts.title")` and `apply_relation_filters` | Covered |
 | `scope` filter | `AllowedFilter::scope` | `allow_scope_filter`, with the handler that builds the condition | Covered |
-| `trashed` filter | `AllowedFilter::trashed` | Not supported | Gap ([#43](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/43)) |
+| `trashed` filter | `AllowedFilter::trashed` | `allow_trashed_filter`, with the soft-delete column of the column map | Covered |
 | Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | Not supported | Gap ([#44](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/44)) |
 | `nullable` filter | `AllowedFilter::nullable` | Not supported | Gap ([#45](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/45)) |
 | Required filter | Not available | `allow_required_filter`, with the `MissingRequiredFilter` error | Own extension |

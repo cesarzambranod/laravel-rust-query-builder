@@ -26,6 +26,7 @@ pub struct Model {
     pub name: String,
     pub comments_count: Option<i64>,
     pub comments_exists: Option<bool>,
+    pub deleted_at: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -137,6 +138,10 @@ impl ColumnMap for Map {
             _ => None,
         }
     }
+
+    fn trashed_column(&self) -> Option<Column> {
+        Some(Column::DeletedAt)
+    }
 }
 
 struct EmptyMap;
@@ -171,6 +176,13 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
          (1, 1, 'first'),
          (2, 1, 'second'),
          (3, 2, 'third')",
+    )
+    .await
+    .unwrap();
+    // #43: a deleted row, for the soft-delete filter.
+    db.execute_unprepared(
+        "INSERT INTO posts (id, status, name, deleted_at) VALUES
+         (6, 'archived', 'ghost', '2026-12-10 00:00:00')",
     )
     .await
     .unwrap();
@@ -231,6 +243,45 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
     let mut ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
     ids.sort_unstable();
     assert_eq!(ids, vec![1, 2]);
+
+    // #43: the soft-delete filter selects the deleted rows, the ones that are not, or both.
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_trashed_filter("trashed")
+        .resolve_str("filter[trashed]=only")
+        .unwrap();
+    let rows = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![6]);
+
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_trashed_filter("trashed")
+        .resolve_str("filter[trashed]=without")
+        .unwrap();
+    let rows = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let mut ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_trashed_filter("trashed")
+        .resolve_str("filter[trashed]=with")
+        .unwrap();
+    let rows = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let mut ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
 
     // #35 review: the combined function applies the root filters and the relation filters.
     let plan = QueryBuilder::<Select<Entity>>::new()
@@ -338,12 +389,16 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
         .unwrap();
     let counts: Vec<Option<i64>> = rows.iter().map(|row| row.comments_count).collect();
     let exists: Vec<Option<bool>> = rows.iter().map(|row| row.comments_exists).collect();
-    assert_eq!(counts, [Some(2), Some(1), Some(0), Some(0), Some(0)]);
+    assert_eq!(
+        counts,
+        [Some(2), Some(1), Some(0), Some(0), Some(0), Some(0)]
+    );
     assert_eq!(
         exists,
         [
             Some(true),
             Some(true),
+            Some(false),
             Some(false),
             Some(false),
             Some(false)

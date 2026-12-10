@@ -11,7 +11,7 @@ use crate::error::QueryBuilderError;
 use crate::plan::{
     AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode, FilterOperator,
     IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode, ResolvedQueryPlan,
-    SortDirection,
+    SortDirection, TrashedMode,
 };
 
 /// Resolves the raw query string from a Laravel Rust request with the core parser and allowlists.
@@ -29,6 +29,14 @@ pub fn resolve_request<M>(
 pub trait ColumnMap<M> {
     /// Returns the trusted expression for `name`, or `None` when it is not mapped.
     fn column(&self, name: &str) -> Option<Expr>;
+
+    /// The expression that marks a row as deleted, when the model has soft deletes.
+    ///
+    /// It is the expression the soft-delete filter compares, `deleted_at` in the usual
+    /// convention. The default is `None`: a model without soft deletes has no trashed filter.
+    fn trashed_column(&self) -> Option<Expr> {
+        None
+    }
 }
 
 /// Applies the plan's filters and sorts to a Laravel Rust model query.
@@ -176,6 +184,12 @@ where
                     member.field
                 )));
             }
+            FilterMode::Trashed(_) => {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "filter `{}` is a soft-delete filter and cannot take part in a filter group",
+                    member.field
+                )));
+            }
         };
         conditions.push(condition);
     }
@@ -262,6 +276,24 @@ where
         } => {
             handler.apply(&mut query, &filter.field, &filter.values, *match_mode)?;
             Ok(query)
+        }
+        FilterMode::Trashed(mode) => {
+            // The deleted rows and the rows that are not are both kept: no condition.
+            if *mode == TrashedMode::With {
+                return Ok(query);
+            }
+            let Some(column) = map.trashed_column() else {
+                return Err(QueryBuilderError::MalformedQuery(
+                    "the soft-delete filter needs a soft delete column in the column map"
+                        .to_string(),
+                ));
+            };
+            let condition = if *mode == TrashedMode::Without {
+                column.is_null()
+            } else {
+                column.is_not_null()
+            };
+            Ok(query.filter(condition))
         }
         FilterMode::Custom(handler) => {
             handler.apply(&mut query, &filter.field, &filter.values)?;

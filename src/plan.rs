@@ -84,6 +84,23 @@ pub enum FilterMode<Ctx> {
         /// The matching the scope applies to the values.
         match_mode: FilterMatchMode,
     },
+    /// A soft-delete filter: the value the client sent decides the mode.
+    Trashed(TrashedMode),
+}
+
+/// The rows a soft-delete filter keeps.
+///
+/// It is the counterpart of the values spatie/laravel-query-builder's `AllowedFilter::trashed`
+/// understands: `with` keeps the deleted rows too, `only` keeps only them and `without` keeps
+/// only the rows that are not deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrashedMode {
+    /// Only the rows that are not deleted.
+    Without,
+    /// The rows that are deleted and the rows that are not.
+    With,
+    /// Only the rows that are deleted.
+    Only,
 }
 
 impl<Ctx> FilterMode<Ctx> {
@@ -98,7 +115,7 @@ impl<Ctx> FilterMode<Ctx> {
             Self::BeginsWith => Some(FilterMatchMode::BeginsWith),
             Self::EndsWith => Some(FilterMatchMode::EndsWith),
             Self::Operator { operator } => Some(FilterMatchMode::Operator(*operator)),
-            Self::Custom(_) | Self::Scope { .. } => None,
+            Self::Custom(_) | Self::Scope { .. } | Self::Trashed(_) => None,
         }
     }
 
@@ -180,6 +197,10 @@ impl<Ctx> AppliedFilter<Ctx> {
                 "filter `{}` uses a scope handler and cannot be scoped to a relation",
                 self.field
             ))),
+            FilterMode::Trashed(_) => Err(QueryBuilderError::MalformedQuery(format!(
+                "filter `{}` is a soft-delete filter and cannot be scoped to a relation",
+                self.field
+            ))),
         }
     }
 
@@ -195,7 +216,8 @@ impl<Ctx> AppliedFilter<Ctx> {
             | FilterMode::BeginsWith
             | FilterMode::EndsWith
             | FilterMode::Custom(_)
-            | FilterMode::Scope { .. } => None,
+            | FilterMode::Scope { .. }
+            | FilterMode::Trashed(_) => None,
         }
     }
 }
