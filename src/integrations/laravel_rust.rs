@@ -37,6 +37,19 @@ pub trait ColumnMap<M> {
 /// `contains` expression. If a column is allowlisted by the core but missing from `map`, the
 /// returned error identifies the missing mapping and the query is discarded.
 pub fn apply_filters_and_sorts<M, Map>(
+    query: Builder<M>,
+    plan: &ResolvedQueryPlan<Builder<M>>,
+    map: &Map,
+) -> Result<Builder<M>, QueryBuilderError>
+where
+    Map: ColumnMap<M>,
+{
+    reject_relation_filters(plan)?;
+    apply_filters_and_sorts_inner(query, plan, map)
+}
+
+/// Applies the filters and the sorts of the plan, without the relation filters.
+fn apply_filters_and_sorts_inner<M, Map>(
     mut query: Builder<M>,
     plan: &ResolvedQueryPlan<Builder<M>>,
     map: &Map,
@@ -45,8 +58,9 @@ where
     Map: ColumnMap<M>,
 {
     for filter in &plan.filters {
+        // The relation filters are applied by `apply_relation_filters`: the root column map
+        // does not know them.
         if filter.relation.is_some() {
-            // Relation-scoped filters are applied by apply_relation_filters.
             continue;
         }
         query = apply_filter(query, filter, map)?;
@@ -58,6 +72,38 @@ where
         query = apply_sort(query, sort, map)?;
     }
     Ok(query)
+}
+
+/// Rejects a plan that holds relation filters.
+///
+/// A relation filter needs the relation mapping of the application: applying the root filters
+/// alone would run the query without them.
+fn reject_relation_filters<M>(
+    plan: &ResolvedQueryPlan<Builder<M>>,
+) -> Result<(), QueryBuilderError> {
+    if plan.filters.iter().any(|filter| filter.relation.is_some()) {
+        return Err(QueryBuilderError::MalformedQuery(
+            "the plan holds relation filters: apply them with apply_relation_filters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Applies the filters, the relation filters and the sorts of the plan.
+///
+/// It is the entry point for a plan that holds relation filters: the others reject it.
+pub fn apply_filters_and_sorts_with_relations<M, Map, Relations>(
+    query: Builder<M>,
+    plan: &ResolvedQueryPlan<Builder<M>>,
+    map: &Map,
+    relations: &Relations,
+) -> Result<Builder<M>, QueryBuilderError>
+where
+    Map: ColumnMap<M>,
+    Relations: RelationMap<M>,
+{
+    let query = apply_relation_filters(query, plan, relations)?;
+    apply_filters_and_sorts_inner(query, plan, map)
 }
 
 /// Applies a filter group as a single condition.
@@ -276,13 +322,13 @@ pub trait RelationMap<M> {
 /// A filter whose name carries a relation path, such as `filter[posts.title]`, keeps the root
 /// rows that have a related row matching the values. The root filters of the plan are not
 /// touched: they are applied by [`apply_filters_and_sorts`].
-pub fn apply_relation_filters<M, Map>(
+pub fn apply_relation_filters<M, Relations>(
     mut query: Builder<M>,
     plan: &ResolvedQueryPlan<Builder<M>>,
-    map: &Map,
+    relations: &Relations,
 ) -> Result<Builder<M>, QueryBuilderError>
 where
-    Map: RelationMap<M>,
+    Relations: RelationMap<M>,
 {
     for filter in &plan.filters {
         let Some(relation) = &filter.relation else {
@@ -290,7 +336,7 @@ where
         };
         let relation_path = relation.join(".");
         let mode = filter.relation_mode()?;
-        query = map
+        query = relations
             .filter_relation(query, &relation_path, filter.column(), mode, &filter.values)
             .ok_or_else(|| {
                 QueryBuilderError::MalformedQuery(format!(

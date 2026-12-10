@@ -82,7 +82,7 @@ Three pieces make up the whole flow:
 
 | Step | Type | What it does |
 | --- | --- | --- |
-| 1. Parse | `RawQueryParams` | Splits the query string into `filter[]`, `sort`, `include`, `fields[]` and `page[]` |
+| 1. Parse | `RawQueryParams` | Groups the query string into `filter[]`, `sort`, `include`, `fields[]` and `page[]`; the filter values stay raw |
 | 2. Validate | `QueryBuilder<Ctx>` | Checks every name against the allowlists and rejects the rest |
 | 3. Apply | `ResolvedQueryPlan<Ctx>` | Typed result: your adapter (or your own code) turns it into a query |
 
@@ -306,7 +306,8 @@ assert_eq!(plan.filters[0].values, ["a,b"]);
 ```
 
 The delimiter only applies to the filter values: the sorts, the includes and the fields are
-always separated by commas.
+always separated by commas. A filter group uses the **global** delimiter: the per-filter one
+does not apply to a group, because the group is not a filter of its own.
 
 ### Filter groups
 
@@ -333,22 +334,25 @@ The SeaORM adapter builds `(a OR b)` for an OR group and `(a AND b)` for an AND 
 Laravel Rust adapter builds the same conditions with `any()` and `all()`. The groups are
 combined with each other with `AND`.
 
+The values of a group are split with the global delimiter (`value_delimiter`), not with the
+per-filter one: `allow_filter_with_delimiter` applies to a filter, and a group is not a filter.
+
 The members must be allowed filters of their own: a member that is not allowed is a
 `DisallowedFilter`. A member with a custom handler cannot take part in a group, because a
 custom handler mutates the query instead of building a condition.
 
 ### Relation-scoped filters
 
-A filter whose name carries a relation path keeps the root rows that have a related row
-matching the values: `filter[posts.title]=hello` filters the posts that have a related row
-whose title is `hello`.
+A filter scoped to a relation keeps the root rows that have a related row matching the
+values: `filter[posts.title]=hello` keeps the posts that have a related row whose title is
+`hello`.
 
 ```rust
 use laravel_rust_query_builder::QueryBuilder;
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let plan = QueryBuilder::<()>::new()
-    .allow_filter("posts.title")
+    .allow_relation_filter("posts.title")
     .resolve_str("filter[posts.title]=hello")?;
 
 assert_eq!(plan.filters[0].column(), "title");
@@ -356,9 +360,18 @@ assert_eq!(plan.filters[0].relation.as_ref().unwrap()[0], "posts");
 # Ok(()) }
 ```
 
+The relation scope is **opt-in**: only `allow_relation_filter` gives a filter a relation path.
+A filter registered with `allow_filter` keeps its whole name, dots included, so
+`allow_filter("author.name")` filters a root column called `author.name` and
+`plan.filters[0].column()` returns `author.name`. A relation filter must carry a relation path:
+`allow_relation_filter("title")` is a `MalformedQuery` when the request is resolved.
+
 The name never becomes an identifier: the application owns the relation. The SeaORM adapter
 applies the filter as a correlated `EXISTS` through `RelationFilterMap`, and the Laravel Rust
-adapter applies it with `has_where` through the `RelationMap`.
+adapter applies it with `has_where` through the `RelationMap`. The root adapters
+(`apply_plan`, `apply_filters_and_sorts`) **reject** a plan that holds relation filters instead of
+running the query without them: use `apply_plan_with_relations` or
+`apply_filters_and_sorts_with_relations` for those.
 
 ### Required filters
 
@@ -532,6 +545,22 @@ assert_eq!(plan.sorts[0].direction, SortDirection::Desc);
 `integrations::laravel::resolve_pairs` is the same helper for the pairs that Laravel Rust's Axum
 extractor returns.
 
+When the query string uses custom parameter names, use the `*_with` variants: they take the
+[`ParseOptions`] and read `f[name]=value` for the filter named `f`.
+
+```rust,ignore
+use laravel_rust_query_builder::{integrations::http::resolve_pairs_with, ParseOptions, QueryBuilder};
+
+let options = ParseOptions::default().with_filter("f").with_sort("s");
+let builder = QueryBuilder::<()>::new().allow_filter("status").allow_sort("id");
+let pairs = vec![
+    ("f[status]".to_string(), "active".to_string()),
+    ("s".to_string(), "-id".to_string()),
+];
+
+let plan = resolve_pairs_with(&builder, &pairs, &options)?;
+```
+
 ### SeaORM
 
 Enable the `sea-orm` feature and map the allowlisted names to real columns. The mapping is
@@ -573,6 +602,24 @@ let select = apply_plan(post::Entity::find(), &plan, &PostColumns)?;
 
 // Or only the limits.
 let select = apply_pagination(select, &plan);
+```
+
+`apply_plan` and `apply_filters_and_sorts` **reject** a plan that holds relation filters: the root
+column map does not know them, and running the query without them would return rows the client
+filtered out. Use `apply_plan_with_relations` (root filters, relation filters, sorts, root fields
+and pagination) or `apply_filters_and_sorts_with_relations` for those plans:
+
+```rust,ignore
+use laravel_rust_query_builder::integrations::sea_orm::{RelationFilterMap, apply_plan_with_relations};
+
+// The application owns the relation: it resolves the related entity, the column and the
+// correlation with the root row.
+let select = apply_plan_with_relations(
+    post::Entity::find(),
+    &plan,
+    &PostColumns,
+    &PostRelationFilters,
+)?;
 ```
 
 A filter with a custom value type can be parsed before the select is touched, so a bad value never
@@ -723,6 +770,9 @@ fn resolve_posts(request: &Request) -> Result<Builder<Post>, Box<dyn std::error:
 }
 ```
 
+As in the SeaORM adapter, `apply_filters_and_sorts` rejects a plan that holds relation
+filters: use `apply_filters_and_sorts_with_relations` with the `RelationMap` for those plans.
+
 `fields` are **not** projected onto `Builder<Model>`: Laravel Rust hydrates the complete model
 and its builder does not expose `select`, so the projection cannot be applied to it. The
 fields stay in the plan (`plan.fields_for_resource("comments")`), but the query does not
@@ -751,7 +801,7 @@ status of every topic is one of:
 | Default value | `AllowedFilter::default` | `allow_filter_with_default` | Covered |
 | Ignored values | `AllowedFilter::ignore` | `allow_filter_ignoring` | Covered |
 | Group of filters | `AllowedFilter::groupOr` / `groupAnd` | `allow_filter_group` with `FilterGroup::or` / `and` | Covered |
-| Filter of a relation | `whereHas` over the relation | `allow_filter("posts.title")` and `apply_relation_filters` | Covered |
+| Filter of a relation | `whereHas` over the relation | `allow_relation_filter("posts.title")` and `apply_relation_filters` | Covered |
 | `scope` filter | `AllowedFilter::scope` | Not supported | Gap ([#42](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/42)) |
 | `trashed` filter | `AllowedFilter::trashed` | Not supported | Gap ([#43](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/43)) |
 | Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | Not supported | Gap ([#44](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/44)) |

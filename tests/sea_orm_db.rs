@@ -8,7 +8,7 @@
 
 use laravel_rust_query_builder::integrations::sea_orm::{
     ColumnMap, RelationFilterMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_plan,
-    apply_relation_filters,
+    apply_plan_with_relations, apply_relation_filters,
 };
 use laravel_rust_query_builder::{
     QueryBuilder, QueryBuilderError, RawQueryParams, RelationFilterMode, ResolvedPagination,
@@ -207,7 +207,7 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
 
     // #35: a relation-scoped filter keeps the root rows that have a matching related row.
     let plan = QueryBuilder::<Select<Entity>>::new()
-        .allow_filter("comments.body")
+        .allow_relation_filter("comments.body")
         .resolve_str("filter[comments.body]=first")
         .unwrap();
     let rows = apply_relation_filters(Entity::find(), &plan, &RelationFilters)
@@ -219,6 +219,7 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
     assert_eq!(ids, vec![1]);
 
     let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_relation_filter("comments.body")
         .allow_partial_filter("comments.body")
         .resolve_str("filter[comments.body]=ir")
         .unwrap();
@@ -230,6 +231,24 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
     let mut ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
     ids.sort_unstable();
     assert_eq!(ids, vec![1, 2]);
+
+    // #35 review: the combined function applies the root filters and the relation filters.
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_filter("status")
+        .allow_relation_filter("comments.body")
+        .resolve_str("filter[status]=active&filter[comments.body]=first")
+        .unwrap();
+    let rows = apply_plan_with_relations(Entity::find(), &plan, &Map, &RelationFilters)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![1]);
+
+    // The root adapter rejects the plan instead of running it without the relation filter.
+    let err = apply_plan(Entity::find(), &plan, &Map).err().unwrap();
+    assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
 
     let plan = QueryBuilder::<Select<Entity>>::new()
         .allow_sort("id")

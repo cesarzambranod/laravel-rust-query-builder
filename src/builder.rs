@@ -48,6 +48,8 @@ struct AllowedFilter<Ctx> {
     delimiter: Option<char>,
     /// Whether the request must contain this filter.
     required: bool,
+    /// Whether the filter is scoped to the relation its name carries.
+    relation_scoped: bool,
 }
 
 impl<Ctx> AllowedFilter<Ctx> {
@@ -58,6 +60,7 @@ impl<Ctx> AllowedFilter<Ctx> {
             ignored: Vec::new(),
             delimiter: None,
             required: false,
+            relation_scoped: false,
         }
     }
 }
@@ -324,6 +327,28 @@ impl<Ctx> QueryBuilder<Ctx> {
         self
     }
 
+    /// Allows a filter that is scoped to a relation.
+    ///
+    /// The filter keeps the root rows that have a related row matching the values: the name
+    /// carries the relation path, so `posts.title` is the `title` column of the `posts`
+    /// relation. The name must have a relation path; a filter without one is rejected when the
+    /// request is resolved.
+    ///
+    /// A filter registered only with [`Self::allow_filter`] keeps the whole name, even when it
+    /// has dots: the name is resolved through the column map of the application.
+    ///
+    /// The relation itself is mapped by the application: the SeaORM adapter applies the filter
+    /// as a correlated `EXISTS` and the Laravel Rust adapter applies it with `has_where`.
+    pub fn allow_relation_filter(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.relation_scoped = true;
+        self
+    }
+
     /// Allows sorting by a column.
     pub fn allow_sort(mut self, name: impl Into<String>) -> Self {
         self.allowed_sorts.insert(name.into(), AllowedSort::Column);
@@ -507,6 +532,11 @@ impl<Ctx> QueryBuilder<Ctx> {
 
         for (name, values) in &params.filters {
             if let Some(group) = self.allowed_groups.get(name) {
+                if self.allowed_filters.contains_key(name) {
+                    return Err(QueryBuilderError::MalformedQuery(format!(
+                        "`{name}` is registered as a filter and as a filter group"
+                    )));
+                }
                 groups.push(self.resolve_group(name, group, values)?);
                 continue;
             }
@@ -522,17 +552,15 @@ impl<Ctx> QueryBuilder<Ctx> {
             }
             effective.retain(|value| !allowed.ignored.iter().any(|ignored| ignored == value));
             if effective.is_empty() {
+                if allowed.required {
+                    return Err(QueryBuilderError::MissingRequiredFilter(name.clone()));
+                }
                 continue;
             }
             if let FilterMode::Custom(handler) = &allowed.mode {
                 handler.validate(name, &effective)?;
             }
-            let relation = filter_relation(name);
-            if relation.is_some() && matches!(allowed.mode, FilterMode::Custom(_)) {
-                return Err(QueryBuilderError::MalformedQuery(format!(
-                    "filter `{name}` uses a custom handler and cannot be scoped to a relation"
-                )));
-            }
+            let relation = self.filter_scope(name, allowed)?;
             resolved.insert(name.clone(), (relation, effective));
         }
 
@@ -552,7 +580,8 @@ impl<Ctx> QueryBuilder<Ctx> {
             if let FilterMode::Custom(handler) = &allowed.mode {
                 handler.validate(name, std::slice::from_ref(default))?;
             }
-            resolved.insert(name.clone(), (filter_relation(name), vec![default.clone()]));
+            let relation = self.filter_scope(name, allowed)?;
+            resolved.insert(name.clone(), (relation, vec![default.clone()]));
         }
 
         let mut out = Vec::with_capacity(resolved.len());
@@ -570,6 +599,30 @@ impl<Ctx> QueryBuilder<Ctx> {
             });
         }
         Ok((out, groups))
+    }
+
+    /// The relation a filter is scoped to, when it was registered as a relation filter.
+    ///
+    /// A filter that is not relation-scoped keeps its whole name, even when it has dots.
+    fn filter_scope(
+        &self,
+        name: &str,
+        allowed: &AllowedFilter<Ctx>,
+    ) -> Result<Option<Vec<String>>, QueryBuilderError> {
+        if !allowed.relation_scoped {
+            return Ok(None);
+        }
+        let Some(relation) = filter_relation(name) else {
+            return Err(QueryBuilderError::MalformedQuery(format!(
+                "the relation filter `{name}` must carry a relation path"
+            )));
+        };
+        if matches!(allowed.mode, FilterMode::Custom(_)) {
+            return Err(QueryBuilderError::MalformedQuery(format!(
+                "filter `{name}` uses a custom handler and cannot be scoped to a relation"
+            )));
+        }
+        Ok(Some(relation))
     }
 
     /// Resolves a filter group the client sent as `filter[name]=value`.
@@ -594,7 +647,7 @@ impl<Ctx> QueryBuilder<Ctx> {
                 .allowed_filters
                 .get(member)
                 .ok_or_else(|| QueryBuilderError::DisallowedFilter(member.clone()))?;
-            if filter_relation(member).is_some() {
+            if allowed.relation_scoped {
                 return Err(QueryBuilderError::MalformedQuery(format!(
                     "filter group `{name}` cannot use the relation filter `{member}`"
                 )));
@@ -846,13 +899,17 @@ fn parse_sort(raw: &str) -> (SortDirection, &str) {
 ///
 /// `status` is a column of the root resource; `posts.title` is the `title` column of the
 /// `posts` relation, and `posts.comments.title` the `title` column of the `comments` relation of
-/// `posts`.
+/// `posts`. A name with an empty segment is not a relation scope.
 fn filter_relation(name: &str) -> Option<Vec<String>> {
     let (relation, column) = name.rsplit_once('.')?;
     if relation.is_empty() || column.is_empty() {
         return None;
     }
-    Some(relation.split('.').map(str::to_owned).collect())
+    let segments: Vec<String> = relation.split('.').map(str::to_owned).collect();
+    if segments.iter().any(String::is_empty) {
+        return None;
+    }
+    Some(segments)
 }
 
 /// Splits the raw value of a filter with its delimiter.
@@ -1662,11 +1719,22 @@ mod tests {
         assert_eq!(err, QueryBuilderError::DisallowedFilter("age".into()));
     }
 
-    // #35
+    // #35 review: the relation scope is opt-in.
+    #[test]
+    fn a_dotted_filter_name_is_not_a_relation_scope_by_default() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("author.name")
+            .resolve(&params("filter[author.name]=x"))
+            .unwrap();
+
+        assert!(plan.filters[0].relation.is_none());
+        assert_eq!(plan.filters[0].column(), "author.name");
+    }
+
     #[test]
     fn a_dotted_filter_name_is_scoped_to_a_relation() {
         let plan = QueryBuilder::<FakeQuery>::new()
-            .allow_filter("posts.title")
+            .allow_relation_filter("posts.title")
             .resolve(&params("filter[posts.title]=x"))
             .unwrap();
 
@@ -1674,6 +1742,26 @@ mod tests {
         assert_eq!(relation.len(), 1);
         assert_eq!(relation[0], "posts");
         assert_eq!(plan.filters[0].column(), "title");
+    }
+
+    #[test]
+    fn a_relation_filter_without_a_relation_path_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_relation_filter("title")
+            .resolve(&params("filter[title]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_relation_filter_with_an_empty_path_segment_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_relation_filter("posts..title")
+            .resolve(&params("filter[posts..title]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
     }
 
     #[test]
@@ -1703,7 +1791,7 @@ mod tests {
     #[test]
     fn a_nested_relation_path_is_kept() {
         let plan = QueryBuilder::<FakeQuery>::new()
-            .allow_filter("posts.comments.title")
+            .allow_relation_filter("posts.comments.title")
             .resolve(&params("filter[posts.comments.title]=x"))
             .unwrap();
 
@@ -1730,6 +1818,7 @@ mod tests {
 
         let err = QueryBuilder::<FakeQuery>::new()
             .allow_custom_filter("posts.title", Custom)
+            .allow_relation_filter("posts.title")
             .resolve(&params("filter[posts.title]=x"))
             .err()
             .unwrap();
@@ -1739,7 +1828,7 @@ mod tests {
     #[test]
     fn a_relation_filter_cannot_be_a_group_member() {
         let err = QueryBuilder::<FakeQuery>::new()
-            .allow_filter("posts.title")
+            .allow_relation_filter("posts.title")
             .allow_filter_group("q", FilterGroup::or(["posts.title"]))
             .resolve(&params("filter[q]=x"))
             .err()
@@ -1750,6 +1839,7 @@ mod tests {
     #[test]
     fn a_relation_filter_keeps_its_mode() {
         let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_relation_filter("posts.title")
             .allow_partial_filter("posts.title")
             .resolve(&params("filter[posts.title]=x"))
             .unwrap();
@@ -1806,6 +1896,19 @@ mod tests {
             err,
             QueryBuilderError::DisallowedFilter("first_name".into())
         );
+    }
+
+    // #35 review
+    #[test]
+    fn a_name_that_is_a_filter_and_a_group_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("q")
+            .allow_filter("status")
+            .allow_filter_group("q", FilterGroup::or(["status"]))
+            .resolve(&params("filter[q]=x"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
     }
 
     #[test]
@@ -1913,6 +2016,21 @@ mod tests {
         assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
     }
 
+    #[test]
+    fn a_required_filter_whose_values_are_all_ignored_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_required_filter("tenant")
+            .allow_filter_ignoring("tenant", ["all"])
+            .resolve(&params("filter[tenant]=all"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::MissingRequiredFilter("tenant".into())
+        );
+    }
+
+    // #35 review
     #[test]
     fn a_required_filter_keeps_the_requirement_when_the_mode_is_registered_later() {
         let err = QueryBuilder::<FakeQuery>::new()

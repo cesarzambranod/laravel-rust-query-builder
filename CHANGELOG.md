@@ -21,11 +21,14 @@
   `FilterGroup::and` decide how the members are combined. The plan carries the groups and their
   conjunction; the SeaORM adapter builds nested `Condition::any` / `Condition::all` and the
   Laravel Rust adapter builds `any()` / `all()` of conditions.
-- Relation-scoped filters: a filter whose name carries a relation path, such as
-  `filter[posts.title]`, keeps the root rows that have a related row matching the values. The
-  core splits the name into a relation path and a column, the SeaORM adapter applies it as a
-  correlated `EXISTS` through the new `RelationFilterMap`, and the Laravel Rust adapter applies
-  it with `has_where` through the `RelationMap`. The request name never becomes an identifier.
+- Relation-scoped filters: `QueryBuilder::allow_relation_filter` registers a filter that
+  is scoped to a relation, such as `filter[posts.title]`, which keeps the root rows that have a
+  related row matching the values. The core splits the name into a relation path and a column,
+  the SeaORM adapter applies it as a correlated `EXISTS` through the new `RelationFilterMap`, and
+  the Laravel Rust adapter applies it with `has_where` through the `RelationMap`. The request
+  name never becomes an identifier. The relation scope is opt-in: a filter registered only with
+  `allow_filter` keeps its whole name, dots included, so a root column called `author.name` is
+  still a root column.
 - Relation field projection in SeaORM: `relation_fields` returns the fields selected for a
   relation and rejects the request when the relation is not included in the plan, instead of
   ignoring the fields silently. `relation_select` builds the statement that loads the relation
@@ -33,6 +36,9 @@
   statement.
 - A parity matrix with spatie/laravel-query-builder 7.3.10 in the README, with the status of
   every topic and the issue that follows each gap.
+- The `*_with` variants of the HTTP and Laravel Rust helpers take the `ParseOptions`:
+  `integrations::http::params_from_pairs_with`, `integrations::http::resolve_pairs_with`,
+  `integrations::laravel::params_from_pairs_with` and `integrations::laravel::resolve_pairs_with`.
 
 ### Changed
 
@@ -45,6 +51,28 @@
   its delimiter.
 - The README documents that Laravel Rust cannot project the fields of a relation, because
   `Builder<Model>` does not expose `select`.
+- The root adapters reject a plan that holds relation filters instead of applying the root
+  filters alone: `apply_plan` and `apply_filters_and_sorts` (SeaORM) and
+  `apply_filters_and_sorts` (Laravel Rust) return a `MalformedQuery`. The new
+  `apply_plan_with_relations` (SeaORM) and `apply_filters_and_sorts_with_relations` (Laravel
+  Rust) apply the root filters, the relation filters, the sorts, the fields and the pagination
+  together.
+
+### Fixed
+
+- A required filter whose values are all ignored no longer disappears from the plan: the
+  resolution fails with `MissingRequiredFilter`, because the client sent the parameter and the
+  request cannot be answered without it.
+- A name that is registered both as a filter and as a filter group is a `MalformedQuery`
+  instead of an ambiguity resolved by the order of the allowlists.
+- The relation path of a relation filter rejects empty segments (`posts..title`) instead of
+  building a path with an empty relation.
+- `relation_fields` matches the include path exactly: the fields of `author.posts` require the
+  include `author.posts`, not the include `author`.
+- `relation_select` rejects a relation without fields instead of building a statement that
+  selects nothing.
+- The pagination error names the configured parameter (`p[size]`), not always `page[size]`.
+
 ## 0.6.1 - 2026-12-09
 
 ### Changed

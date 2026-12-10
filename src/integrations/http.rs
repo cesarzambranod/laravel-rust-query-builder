@@ -1,6 +1,6 @@
 //! Framework-agnostic helpers for key/value HTTP query pairs.
 
-use crate::{QueryBuilder, QueryBuilderError, RawQueryParams, ResolvedQueryPlan};
+use crate::{ParseOptions, QueryBuilder, QueryBuilderError, RawQueryParams, ResolvedQueryPlan};
 
 /// Parses a slice of already-decoded HTTP query pairs.
 pub fn params_from_pairs(pairs: &[(String, String)]) -> Result<RawQueryParams, QueryBuilderError> {
@@ -8,6 +8,22 @@ pub fn params_from_pairs(pairs: &[(String, String)]) -> Result<RawQueryParams, Q
         pairs
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+}
+
+/// Parses a slice of already-decoded HTTP query pairs with custom parameter names.
+///
+/// The names come from [`ParseOptions`]; the bracket notation is derived from them, so the
+/// filter named `f` is read as `f[name]=value`.
+pub fn params_from_pairs_with(
+    pairs: &[(String, String)],
+    options: &ParseOptions,
+) -> Result<RawQueryParams, QueryBuilderError> {
+    RawQueryParams::from_pairs_with(
+        pairs
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+        options,
     )
 }
 
@@ -20,6 +36,17 @@ pub fn resolve_pairs<Ctx>(
     builder.resolve(&params)
 }
 
+/// Parses and validates a slice of already-decoded HTTP query pairs with custom parameter
+/// names.
+pub fn resolve_pairs_with<Ctx>(
+    builder: &QueryBuilder<Ctx>,
+    pairs: &[(String, String)],
+    options: &ParseOptions,
+) -> Result<ResolvedQueryPlan<Ctx>, QueryBuilderError> {
+    let params = params_from_pairs_with(pairs, options)?;
+    builder.resolve(&params)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -29,7 +56,7 @@ mod tests {
         clippy::indexing_slicing
     )]
 
-    use crate::{QueryBuilder, QueryBuilderError};
+    use crate::{ParseOptions, QueryBuilder, QueryBuilderError};
 
     #[test]
     fn resolves_string_pairs_without_http_framework_types() {
@@ -43,6 +70,40 @@ mod tests {
 
         let plan = super::resolve_pairs(&builder, &pairs).unwrap();
         assert_eq!(plan.filters[0].values, ["active", "pending"]);
+        assert_eq!(plan.sorts[0].field, "id");
+    }
+
+    #[test]
+    fn parses_pairs_with_custom_parameter_names() {
+        let options = ParseOptions::default().with_filter("f").with_sort("s");
+        let params = super::params_from_pairs_with(
+            &[
+                ("f[status]".to_string(), "active".to_string()),
+                ("s".to_string(), "-id".to_string()),
+            ],
+            &options,
+        )
+        .unwrap();
+
+        let status = params.filters.get("status").unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0], "active");
+        assert_eq!(params.sorts, ["-id"]);
+    }
+
+    #[test]
+    fn resolves_pairs_with_custom_parameter_names() {
+        let options = ParseOptions::default().with_filter("f").with_sort("s");
+        let builder = QueryBuilder::<()>::new()
+            .allow_filter("status")
+            .allow_sort("id");
+        let pairs = [
+            ("f[status]".to_string(), "active".to_string()),
+            ("s".to_string(), "-id".to_string()),
+        ];
+
+        let plan = super::resolve_pairs_with(&builder, &pairs, &options).unwrap();
+        assert_eq!(plan.filters[0].field, "status");
         assert_eq!(plan.sorts[0].field, "id");
     }
 

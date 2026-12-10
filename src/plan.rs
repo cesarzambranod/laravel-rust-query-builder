@@ -103,8 +103,9 @@ pub struct AppliedFilter<Ctx> {
     pub field: String,
     /// The relation the filter is scoped to; `None` filters the root resource.
     ///
-    /// `filter[posts.title]` is scoped to the `posts` relation: the root rows are kept when the
-    /// relation has a row whose `title` matches.
+    /// A filter registered with `allow_relation_filter` is scoped to the relation its name
+    /// carries: `filter[posts.title]` is scoped to the `posts` relation and the root rows are
+    /// kept when the relation has a row whose `title` matches.
     pub relation: Option<Vec<String>>,
     /// How the values are interpreted.
     pub mode: FilterMode<Ctx>,
@@ -113,12 +114,16 @@ pub struct AppliedFilter<Ctx> {
 }
 
 impl<Ctx> AppliedFilter<Ctx> {
-    /// The column the filter compares: the last segment of the filter name.
+    /// The column the filter compares.
     ///
     /// The column of a relation-scoped filter belongs to the related entity, not to the root
-    /// one.
+    /// one, so it is the last segment of the name. The column of a filter of the root
+    /// resource is the whole name, even when it has dots.
     pub fn column(&self) -> &str {
-        self.field.rsplit('.').next().unwrap_or(self.field.as_str())
+        match &self.relation {
+            Some(_) => self.field.rsplit('.').next().unwrap_or(self.field.as_str()),
+            None => self.field.as_str(),
+        }
     }
 
     /// The mode of a relation-scoped filter.
