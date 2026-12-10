@@ -90,8 +90,10 @@ pub struct PageRequest {
 /// The raw, unvalidated contents of a query string.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RawQueryParams {
-    /// `filter[name]` values, in the order each name first appeared. `None` is the root filter
-    /// (rejected by validation, but represented so the builder can report it precisely).
+    /// `filter[name]` values, in the order each name first appeared, **not split**: the
+    /// delimiter that separates the values of a filter is configured in the builder, so the raw
+    /// value is kept until the filter is resolved (#36). `None` is the root filter (rejected by
+    /// validation, but represented so the builder can report it precisely).
     pub filters: BTreeMap<String, Vec<String>>,
     /// `sort` entries, in the order received.
     pub sorts: Vec<String>,
@@ -191,8 +193,16 @@ impl RawQueryParams {
 
         let filter_prefix = bracket_prefix(&options.filter);
         if let Some(name) = parse_bracket_key(key, &filter_prefix, &options.filter)? {
-            let values = parse_list(value, &format!("{}[{name}]", options.filter))?;
-            self.filters.entry(name).or_default().extend(values);
+            // The value is kept raw: the delimiter that splits it is configured in the builder,
+            // where the filter is already known (#36).
+            let raw = value.trim();
+            if raw.is_empty() {
+                return Err(QueryBuilderError::MalformedQuery(format!(
+                    "`{}[{name}]` must not be empty",
+                    options.filter
+                )));
+            }
+            self.filters.entry(name).or_default().push(raw.to_owned());
             return Ok(());
         }
         let fields_prefix = bracket_prefix(&options.fields);
@@ -353,13 +363,13 @@ mod tests {
         );
     }
 
-    // RF-01.2
+    // RF-01.2 — the values are split by the builder, where the filter is known (#36)
     #[test]
-    fn parses_comma_separated_filter_values_in_order() {
+    fn keeps_the_comma_separated_filter_value_raw() {
         let params = parse("filter[status]=active,pending");
         assert_eq!(
             params.filters.get("status").unwrap(),
-            &["active".to_string(), "pending".to_string()]
+            &["active,pending".to_string()]
         );
     }
 
@@ -493,12 +503,14 @@ mod tests {
     }
 
     #[test]
-    fn trims_tokens_and_discards_empty_commas() {
+    fn trims_the_raw_filter_value_and_discards_empty_commas_in_the_includes() {
         let params =
             parse("filter[status]=active,%20pending%20,,&include=roles,%20posts.comments%20");
+        // The filter value is kept raw (only its edges are trimmed); the tokens are trimmed when
+        // the builder splits it (#36).
         assert_eq!(
             params.filters.get("status").unwrap(),
-            &["active".to_string(), "pending".to_string()]
+            &["active, pending ,,".to_string()]
         );
         assert_eq!(params.includes, ["roles", "posts.comments"]);
     }
@@ -558,7 +570,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             params.filters.get("status").unwrap(),
-            &["active".to_string(), "pending".to_string()]
+            &["active,pending".to_string()]
         );
         assert_eq!(params.sorts, ["-created_at"]);
         assert_eq!(params.includes, ["posts.comments"]);
@@ -791,6 +803,25 @@ mod tests {
         assert_eq!(
             params.fields.get(&Some("posts".to_string())).unwrap(),
             &["id".to_string()]
+        );
+    }
+
+    // #36
+    #[test]
+    fn keeps_the_raw_filter_value() {
+        let params = parse("filter[status]=active,pending");
+        assert_eq!(
+            params.filters.get("status").unwrap(),
+            &["active,pending".to_string()]
+        );
+    }
+
+    #[test]
+    fn trims_the_raw_filter_value() {
+        let params = parse("filter[status]=%20active,pending%20");
+        assert_eq!(
+            params.filters.get("status").unwrap(),
+            &["active,pending".to_string()]
         );
     }
 

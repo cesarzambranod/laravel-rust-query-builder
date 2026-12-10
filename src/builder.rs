@@ -43,6 +43,8 @@ struct AllowedFilter<Ctx> {
     mode: FilterMode<Ctx>,
     default: Option<String>,
     ignored: Vec<String>,
+    /// The delimiter that splits the values of this filter; `None` uses the global one.
+    delimiter: Option<char>,
 }
 
 impl<Ctx> AllowedFilter<Ctx> {
@@ -51,6 +53,7 @@ impl<Ctx> AllowedFilter<Ctx> {
             mode,
             default: None,
             ignored: Vec::new(),
+            delimiter: None,
         }
     }
 }
@@ -65,6 +68,8 @@ pub struct QueryBuilder<Ctx> {
     pagination_enabled: bool,
     default_page_size: Option<usize>,
     max_page_size: Option<usize>,
+    /// The delimiter that splits the values of the filters; `None` disables the splitting.
+    value_delimiter: Option<char>,
 }
 
 impl<Ctx> Default for QueryBuilder<Ctx> {
@@ -85,36 +90,31 @@ impl<Ctx> QueryBuilder<Ctx> {
             pagination_enabled: false,
             default_page_size: None,
             max_page_size: None,
+            value_delimiter: Some(','),
         }
     }
 
     /// Allows an exact-match filter.
     pub fn allow_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters
-            .insert(name.into(), AllowedFilter::with_mode(FilterMode::Exact));
+        self.set_mode(name.into(), FilterMode::Exact);
         self
     }
 
     /// Allows a partial-match filter. The integration builds the matching pattern.
     pub fn allow_partial_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters
-            .insert(name.into(), AllowedFilter::with_mode(FilterMode::Partial));
+        self.set_mode(name.into(), FilterMode::Partial);
         self
     }
 
     /// Allows a filter whose values must match the beginning of the column.
     pub fn allow_begins_with_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters.insert(
-            name.into(),
-            AllowedFilter::with_mode(FilterMode::BeginsWith),
-        );
+        self.set_mode(name.into(), FilterMode::BeginsWith);
         self
     }
 
     /// Allows a filter whose values must match the end of the column.
     pub fn allow_ends_with_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters
-            .insert(name.into(), AllowedFilter::with_mode(FilterMode::EndsWith));
+        self.set_mode(name.into(), FilterMode::EndsWith);
         self
     }
 
@@ -128,10 +128,7 @@ impl<Ctx> QueryBuilder<Ctx> {
         name: impl Into<String>,
         operator: FilterOperator,
     ) -> Self {
-        self.allowed_filters.insert(
-            name.into(),
-            AllowedFilter::with_mode(FilterMode::Operator { operator }),
-        );
+        self.set_mode(name.into(), FilterMode::Operator { operator });
         self
     }
 
@@ -141,11 +138,17 @@ impl<Ctx> QueryBuilder<Ctx> {
         name: impl Into<String>,
         handler: impl FilterHandler<Ctx> + 'static,
     ) -> Self {
-        self.allowed_filters.insert(
-            name.into(),
-            AllowedFilter::with_mode(FilterMode::Custom(Arc::new(handler))),
-        );
+        self.set_mode(name.into(), FilterMode::Custom(Arc::new(handler)));
         self
+    }
+
+    /// Sets the mode of a filter, keeping its default, ignored values and delimiter.
+    fn set_mode(&mut self, name: String, mode: FilterMode<Ctx>) {
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.mode = mode;
     }
 
     /// Applies a value when the filter is absent from the request.
@@ -186,6 +189,34 @@ impl<Ctx> QueryBuilder<Ctx> {
             .entry(name)
             .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
         entry.ignored.extend(ignored);
+        self
+    }
+
+    /// Sets the delimiter that splits the values of the filters.
+    ///
+    /// The default delimiter is `,`. A delimiter of `None` disables the splitting: the value the
+    /// client sent is used as it is. One filter can override the global delimiter with
+    /// [`Self::allow_filter_with_delimiter`].
+    ///
+    /// The delimiter only applies to the filter values; the sorts, the includes and the fields are
+    /// always separated by commas.
+    pub fn value_delimiter(mut self, delimiter: Option<char>) -> Self {
+        self.value_delimiter = delimiter;
+        self
+    }
+
+    /// Sets the delimiter that splits the values of one filter.
+    ///
+    /// The delimiter overrides the global one for this filter only. Registering the filter with a
+    /// delimiter is enough to allow it: the filter behaves like an exact filter until another mode
+    /// is registered.
+    pub fn allow_filter_with_delimiter(mut self, name: impl Into<String>, delimiter: char) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.delimiter = Some(delimiter);
         self
     }
 
@@ -373,11 +404,13 @@ impl<Ctx> QueryBuilder<Ctx> {
                 .allowed_filters
                 .get(name)
                 .ok_or_else(|| QueryBuilderError::DisallowedFilter(name.clone()))?;
-            let effective: Vec<String> = values
-                .iter()
-                .filter(|value| !allowed.ignored.iter().any(|ignored| ignored == *value))
-                .cloned()
-                .collect();
+            // The per-filter delimiter wins over the global one (#36).
+            let delimiter = allowed.delimiter.or(self.value_delimiter);
+            let mut effective: Vec<String> = Vec::new();
+            for raw in values {
+                effective.extend(split_values(raw, delimiter, name)?);
+            }
+            effective.retain(|value| !allowed.ignored.iter().any(|ignored| ignored == value));
             if effective.is_empty() {
                 continue;
             }
@@ -638,6 +671,32 @@ fn parse_sort(raw: &str) -> (SortDirection, &str) {
     } else {
         (SortDirection::Asc, raw)
     }
+}
+
+/// Splits the raw value of a filter with its delimiter.
+///
+/// A delimiter of `None` keeps the value as it is. The tokens are trimmed and the empty ones are
+/// discarded; a value that leaves nothing behind is malformed.
+fn split_values(
+    raw: &str,
+    delimiter: Option<char>,
+    name: &str,
+) -> Result<Vec<String>, QueryBuilderError> {
+    let Some(delimiter) = delimiter else {
+        return Ok(vec![raw.to_owned()]);
+    };
+    let tokens: Vec<String> = raw
+        .split(delimiter)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        return Err(QueryBuilderError::MalformedQuery(format!(
+            "`{name}` must not be empty"
+        )));
+    }
+    Ok(tokens)
 }
 
 fn split_include_path(path: &str) -> Result<Vec<String>, ()> {
@@ -1416,5 +1475,97 @@ mod tests {
         let builder = QueryBuilder::<FakeQuery>::default();
         let err = builder.resolve_str("filter[age]=21").err().unwrap();
         assert_eq!(err, QueryBuilderError::DisallowedFilter("age".into()));
+    }
+
+    // #36
+    #[test]
+    fn splits_the_filter_values_with_the_default_delimiter() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[status]=active,pending"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["active", "pending"]);
+    }
+
+    #[test]
+    fn a_global_delimiter_replaces_the_comma() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("voltage")
+            .value_delimiter(Some('|'))
+            .resolve(&params("filter[voltage]=12,4V|4,7V"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["12,4V", "4,7V"]);
+    }
+
+    #[test]
+    fn a_per_filter_delimiter_overrides_the_global_one() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("voltage")
+            .allow_filter_with_delimiter("voltage", '|')
+            .value_delimiter(Some(';'))
+            .resolve(&params("filter[voltage]=12,4V|4,7V"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["12,4V", "4,7V"]);
+    }
+
+    #[test]
+    fn the_splitting_can_be_disabled() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("name")
+            .value_delimiter(None)
+            .resolve(&params("filter[name]=a,b"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["a,b"]);
+    }
+
+    #[test]
+    fn a_per_filter_delimiter_applies_when_the_splitting_is_disabled_globally() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("voltage")
+            .allow_filter_with_delimiter("voltage", '|')
+            .value_delimiter(None)
+            .resolve(&params("filter[voltage]=12,4V|4,7V"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["12,4V", "4,7V"]);
+    }
+
+    #[test]
+    fn a_value_that_splits_into_nothing_is_malformed() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[status]=,"))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn the_ignored_values_still_apply_after_the_split() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .allow_filter_ignoring("status", ["all"])
+            .resolve(&params("filter[status]=active,all"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["active"]);
+    }
+
+    #[test]
+    fn a_delimiter_registers_the_filter_when_it_is_not_allowed_yet() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_delimiter("voltage", '|')
+            .resolve(&params("filter[voltage]=a|b"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["a", "b"]);
+    }
+
+    #[test]
+    fn the_per_filter_delimiter_survives_a_later_mode_registration() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_delimiter("name", '|')
+            .allow_partial_filter("name")
+            .resolve(&params("filter[name]=a|b"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["a", "b"]);
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
     }
 }

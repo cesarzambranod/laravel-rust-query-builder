@@ -63,10 +63,10 @@ mod tests {
         ])
         .unwrap();
 
+        // The filter value is kept raw; the builder splits it with the delimiter (#36).
         let status = params.filters.get("status").unwrap();
-        assert_eq!(status.len(), 2);
-        assert_eq!(status[0], "active");
-        assert_eq!(status[1], "pending");
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0], "active,pending");
         assert_eq!(params.sorts, ["-id"]);
     }
 }
