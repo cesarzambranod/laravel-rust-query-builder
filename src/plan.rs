@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::builder::{FilterHandler, SortHandler};
+use crate::error::QueryBuilderError;
 
 /// The direction of a sort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,10 +79,33 @@ pub enum FilterMode<Ctx> {
     Custom(Arc<dyn FilterHandler<Ctx>>),
 }
 
+/// The mode of a relation-scoped filter.
+///
+/// It mirrors the column-based filter modes of the core, minus the custom handler: a custom
+/// handler mutates the root query and cannot be applied to a related entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationFilterMode {
+    /// The values match the related column exactly.
+    Exact,
+    /// The values match the related column partially.
+    Partial,
+    /// The values match the beginning of the related column.
+    BeginsWith,
+    /// The values match the end of the related column.
+    EndsWith,
+    /// The values are compared with an explicit comparison operator.
+    Operator(FilterOperator),
+}
+
 /// A filter that passed the allowlist.
 pub struct AppliedFilter<Ctx> {
     /// The name of the allowed filter; nested filters keep their dotted path.
     pub field: String,
+    /// The relation the filter is scoped to; `None` filters the root resource.
+    ///
+    /// `filter[posts.title]` is scoped to the `posts` relation: the root rows are kept when the
+    /// relation has a row whose `title` matches.
+    pub relation: Option<Vec<String>>,
     /// How the values are interpreted.
     pub mode: FilterMode<Ctx>,
     /// The values, in the order received.
@@ -89,6 +113,32 @@ pub struct AppliedFilter<Ctx> {
 }
 
 impl<Ctx> AppliedFilter<Ctx> {
+    /// The column the filter compares: the last segment of the filter name.
+    ///
+    /// The column of a relation-scoped filter belongs to the related entity, not to the root
+    /// one.
+    pub fn column(&self) -> &str {
+        self.field.rsplit('.').next().unwrap_or(self.field.as_str())
+    }
+
+    /// The mode of a relation-scoped filter.
+    ///
+    /// A custom handler mutates the root query and cannot be applied to a related entity, so it
+    /// is rejected.
+    pub fn relation_mode(&self) -> Result<RelationFilterMode, QueryBuilderError> {
+        match &self.mode {
+            FilterMode::Exact => Ok(RelationFilterMode::Exact),
+            FilterMode::Partial => Ok(RelationFilterMode::Partial),
+            FilterMode::BeginsWith => Ok(RelationFilterMode::BeginsWith),
+            FilterMode::EndsWith => Ok(RelationFilterMode::EndsWith),
+            FilterMode::Operator { operator } => Ok(RelationFilterMode::Operator(*operator)),
+            FilterMode::Custom(_) => Err(QueryBuilderError::MalformedQuery(format!(
+                "filter `{}` uses a custom handler and cannot be scoped to a relation",
+                self.field
+            ))),
+        }
+    }
+
     /// The comparison operator of the filter, when it has one.
     ///
     /// Exact filters compare with `=`; partial, prefix, suffix and custom filters have no
@@ -341,6 +391,7 @@ mod tests {
     fn applied_filter_reports_its_comparison_operator() {
         let filter = AppliedFilter::<FakeQuery> {
             field: "salary".into(),
+            relation: None,
             mode: FilterMode::Operator {
                 operator: FilterOperator::GreaterThanOrEqual,
             },
@@ -353,6 +404,7 @@ mod tests {
     fn applied_filter_exposes_field_mode_and_values() {
         let filter = AppliedFilter::<FakeQuery> {
             field: "status".into(),
+            relation: None,
             mode: FilterMode::Exact,
             values: vec!["active".into(), "pending".into()],
         };
@@ -365,6 +417,7 @@ mod tests {
     fn custom_filter_mode_applies_the_handler_to_the_context() {
         let filter = AppliedFilter {
             field: "status".into(),
+            relation: None,
             mode: FilterMode::Custom(Arc::new(RecordFilter)),
             values: vec!["active".into(), "pending".into()],
         };
@@ -383,6 +436,7 @@ mod tests {
         let plan = ResolvedQueryPlan::<FakeQuery> {
             filters: vec![AppliedFilter {
                 field: "status".into(),
+                relation: None,
                 mode: FilterMode::Partial,
                 values: vec!["act".into()],
             }],

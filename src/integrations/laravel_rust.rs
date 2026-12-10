@@ -10,7 +10,8 @@ use crate::QueryBuilder;
 use crate::error::QueryBuilderError;
 use crate::plan::{
     AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode, FilterOperator,
-    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, ResolvedQueryPlan, SortDirection,
+    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode, ResolvedQueryPlan,
+    SortDirection,
 };
 
 /// Resolves the raw query string from a Laravel Rust request with the core parser and allowlists.
@@ -44,6 +45,10 @@ where
     Map: ColumnMap<M>,
 {
     for filter in &plan.filters {
+        if filter.relation.is_some() {
+            // Relation-scoped filters are applied by apply_relation_filters.
+            continue;
+        }
         query = apply_filter(query, filter, map)?;
     }
     for group in &plan.groups {
@@ -246,6 +251,54 @@ pub trait RelationMap<M> {
         let _ = (query, path);
         None
     }
+
+    /// Applies a relation-scoped filter, such as `filter[posts.title]=x`.
+    ///
+    /// The implementation builds the condition with the typed relation (`has_where` or
+    /// `doesnt_have_where`) and returns the query. `relation` is the dotted relation path
+    /// (`posts`) and `column` the name of the column of the related entity. Return `None` when
+    /// the relation is not mapped.
+    fn filter_relation(
+        &self,
+        query: Builder<M>,
+        relation: &str,
+        column: &str,
+        mode: RelationFilterMode,
+        values: &[String],
+    ) -> Option<Builder<M>> {
+        let _ = (query, relation, column, mode, values);
+        None
+    }
+}
+
+/// Applies the relation-scoped filters of the plan through the relation map.
+///
+/// A filter whose name carries a relation path, such as `filter[posts.title]`, keeps the root
+/// rows that have a related row matching the values. The root filters of the plan are not
+/// touched: they are applied by [`apply_filters_and_sorts`].
+pub fn apply_relation_filters<M, Map>(
+    mut query: Builder<M>,
+    plan: &ResolvedQueryPlan<Builder<M>>,
+    map: &Map,
+) -> Result<Builder<M>, QueryBuilderError>
+where
+    Map: RelationMap<M>,
+{
+    for filter in &plan.filters {
+        let Some(relation) = &filter.relation else {
+            continue;
+        };
+        let relation_path = relation.join(".");
+        let mode = filter.relation_mode()?;
+        query = map
+            .filter_relation(query, &relation_path, filter.column(), mode, &filter.values)
+            .ok_or_else(|| {
+                QueryBuilderError::MalformedQuery(format!(
+                    "no Laravel Rust relation filter mapping for `{relation_path}`"
+                ))
+            })?;
+    }
+    Ok(query)
 }
 
 /// Applies the plan's validated `page[number]`/`page[size]` as `LIMIT`/`OFFSET`.

@@ -11,7 +11,8 @@ use sea_orm::{
 use crate::error::QueryBuilderError;
 use crate::plan::{
     AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterMode, FilterOperator,
-    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, ResolvedQueryPlan, SortDirection,
+    IncludeKind, IncludePath, MAX_PAGINATION_VALUE, RelationFilterMode, ResolvedQueryPlan,
+    SortDirection,
 };
 
 /// Resolves an allowlisted filter/sort/field name to a SeaORM column.
@@ -36,6 +37,10 @@ where
     M: ColumnMap,
 {
     for filter in &plan.filters {
+        if filter.relation.is_some() {
+            // Relation-scoped filters are applied by apply_relation_filters.
+            continue;
+        }
         select = apply_filter(select, filter, map)?;
     }
     for group in &plan.groups {
@@ -159,6 +164,58 @@ where
                 select = select.column_as(Expr::exists(subquery), alias.as_str());
             }
         }
+    }
+    Ok(select)
+}
+
+/// Maps an allowlisted relation-scoped filter to the related entity's subquery.
+///
+/// The application owns the relation: it resolves the related entity, the column and the
+/// correlation with the root row. The crate decides that the filter is a relation scope and
+/// that the request name never becomes an identifier.
+pub trait RelationFilterMap {
+    /// The subquery that selects the related rows of `relation` that match the filter, already
+    /// correlated with the root row.
+    ///
+    /// `relation` is the dotted relation path (`posts`), `column` the name of the column of the
+    /// related entity and `values` the values the client sent.
+    fn relation_filter_subquery(
+        &self,
+        relation: &str,
+        column: &str,
+        mode: RelationFilterMode,
+        values: &[String],
+    ) -> Option<SelectStatement>;
+}
+
+/// Applies the relation-scoped filters of the plan as correlated `EXISTS` conditions.
+///
+/// A filter whose name carries a relation path, such as `filter[posts.title]`, keeps the root
+/// rows that have a related row matching the values. The root filters of the plan are not
+/// touched: they are applied by [`apply_filters_and_sorts`].
+pub fn apply_relation_filters<E, M>(
+    mut select: Select<E>,
+    plan: &ResolvedQueryPlan<Select<E>>,
+    map: &M,
+) -> Result<Select<E>, QueryBuilderError>
+where
+    E: EntityTrait,
+    M: RelationFilterMap,
+{
+    for filter in &plan.filters {
+        let Some(relation) = &filter.relation else {
+            continue;
+        };
+        let relation_path = relation.join(".");
+        let mode = filter.relation_mode()?;
+        let subquery = map
+            .relation_filter_subquery(&relation_path, filter.column(), mode, &filter.values)
+            .ok_or_else(|| {
+                QueryBuilderError::MalformedQuery(format!(
+                    "no SeaORM relation filter mapping for `{relation_path}`"
+                ))
+            })?;
+        select = select.filter(Expr::exists(subquery));
     }
     Ok(select)
 }
@@ -699,6 +756,85 @@ mod tests {
         assert!(s.contains("John"), "sql: {s}");
         assert!(s.contains("Doe"), "sql: {s}");
         assert!(s.contains(" AND "), "sql: {s}");
+    }
+
+    // #35
+    struct RelationFilters;
+
+    impl RelationFilterMap for RelationFilters {
+        fn relation_filter_subquery(
+            &self,
+            relation: &str,
+            column: &str,
+            mode: RelationFilterMode,
+            values: &[String],
+        ) -> Option<SelectStatement> {
+            if relation != "posts" || column != "name" {
+                return None;
+            }
+            let _ = (mode, values);
+            Some(
+                Entity::find()
+                    .select_only()
+                    .column(Column::Name)
+                    .into_query(),
+            )
+        }
+    }
+
+    struct EmptyRelationFilters;
+
+    impl RelationFilterMap for EmptyRelationFilters {
+        fn relation_filter_subquery(
+            &self,
+            _relation: &str,
+            _column: &str,
+            _mode: RelationFilterMode,
+            _values: &[String],
+        ) -> Option<SelectStatement> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_relation_filter_becomes_a_correlated_exists() {
+        let raw = RawQueryParams::parse("filter[posts.name]=x").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("posts.name")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_relation_filters(Entity::find(), &plan, &RelationFilters).unwrap());
+        assert!(s.contains("EXISTS"), "sql: {s}");
+        assert!(!s.contains("posts.name"), "sql: {s}");
+    }
+
+    #[test]
+    fn a_relation_filter_without_a_mapping_is_rejected() {
+        let raw = RawQueryParams::parse("filter[posts.name]=x").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("posts.name")
+            .resolve(&raw)
+            .unwrap();
+
+        let err = apply_relation_filters(Entity::find(), &plan, &EmptyRelationFilters)
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn the_root_filters_ignore_the_relation_scoped_filters() {
+        let raw = RawQueryParams::parse("filter[posts.name]=x&filter[status]=active").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_filter("posts.name")
+            .allow_filter("status")
+            .resolve(&raw)
+            .unwrap();
+
+        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
+        assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
+        assert!(!s.contains("EXISTS"), "sql: {s}");
     }
 
     #[test]

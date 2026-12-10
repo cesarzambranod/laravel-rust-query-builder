@@ -13,11 +13,11 @@ use laravel::http::Request;
 use laravel::model::{HasMany, Relation, model};
 use laravel_rust_query_builder::integrations::laravel_rust::{
     ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_pagination,
-    resolve_request,
+    apply_relation_filters, resolve_request,
 };
 use laravel_rust_query_builder::{
-    FilterGroup, FilterOperator, QueryBuilder, QueryBuilderError, ResolvedPagination,
-    ResolvedQueryPlan,
+    FilterGroup, FilterOperator, IncludePath, QueryBuilder, QueryBuilderError, RelationFilterMode,
+    ResolvedPagination, ResolvedQueryPlan,
 };
 
 #[model]
@@ -137,6 +137,43 @@ fn a_filter_group_is_applied_as_one_condition() {
     assert!(debug.contains("status"));
     assert!(debug.contains("id"));
     assert!(debug.contains("John"));
+}
+
+struct UserRelationFilters;
+
+impl RelationMap<User> for UserRelationFilters {
+    fn include(&self, query: Builder<User>, _path: &IncludePath) -> Option<Builder<User>> {
+        Some(query)
+    }
+
+    fn filter_relation(
+        &self,
+        query: Builder<User>,
+        relation: &str,
+        column: &str,
+        _mode: RelationFilterMode,
+        values: &[String],
+    ) -> Option<Builder<User>> {
+        if relation != "posts" || column != "status" {
+            return None;
+        }
+        let value = values.first().cloned().unwrap_or_default();
+        Some(query.filter(col(column).eq(value)))
+    }
+}
+
+#[test]
+fn a_relation_filter_is_applied_through_the_relation_map() {
+    let builder = QueryBuilder::<Builder<User>>::new().allow_filter("posts.status");
+    let plan = builder.resolve_str("filter[posts.status]=active").unwrap();
+
+    assert_eq!(plan.filters[0].relation.as_ref().unwrap()[0], "posts");
+
+    let query = apply_relation_filters(User::query(), &plan, &UserRelationFilters).unwrap();
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("status"));
+    assert!(debug.contains("active"));
 }
 
 #[test]

@@ -7,10 +7,12 @@
 )]
 
 use laravel_rust_query_builder::integrations::sea_orm::{
-    ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_plan,
+    ColumnMap, RelationFilterMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_plan,
+    apply_relation_filters,
 };
 use laravel_rust_query_builder::{
-    QueryBuilder, QueryBuilderError, RawQueryParams, ResolvedPagination, ResolvedQueryPlan,
+    QueryBuilder, QueryBuilderError, RawQueryParams, RelationFilterMode, ResolvedPagination,
+    ResolvedQueryPlan,
 };
 use sea_orm::sea_query::{BinOper, Expr, SelectStatement};
 use sea_orm::{Database, QueryOrder, QuerySelect, QueryTrait, Schema, Select, entity::prelude::*};
@@ -80,6 +82,37 @@ impl RelationMap for Relations {
             ),
             _ => None,
         }
+    }
+}
+
+/// Builds the correlated subqueries of the relation-scoped filters.
+struct RelationFilters;
+
+impl RelationFilterMap for RelationFilters {
+    fn relation_filter_subquery(
+        &self,
+        relation: &str,
+        column: &str,
+        mode: RelationFilterMode,
+        values: &[String],
+    ) -> Option<SelectStatement> {
+        if relation != "comments" || column != "body" {
+            return None;
+        }
+        let mut select = comments::Entity::find()
+            .select_only()
+            .column(comments::Column::Id)
+            .filter(comments_of_the_current_post());
+        for value in values {
+            select = match mode {
+                RelationFilterMode::Exact => select.filter(comments::Column::Body.eq(value)),
+                RelationFilterMode::Partial => {
+                    select.filter(comments::Column::Body.contains(value))
+                }
+                _ => return None,
+            };
+        }
+        Some(select.into_query())
     }
 }
 
@@ -171,6 +204,32 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
         .unwrap();
     let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![3, 2, 1]);
+
+    // #35: a relation-scoped filter keeps the root rows that have a matching related row.
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_filter("comments.body")
+        .resolve_str("filter[comments.body]=first")
+        .unwrap();
+    let rows = apply_relation_filters(Entity::find(), &plan, &RelationFilters)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![1]);
+
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_partial_filter("comments.body")
+        .resolve_str("filter[comments.body]=ir")
+        .unwrap();
+    let rows = apply_relation_filters(Entity::find(), &plan, &RelationFilters)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let mut ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2]);
 
     let plan = QueryBuilder::<Select<Entity>>::new()
         .allow_sort("id")

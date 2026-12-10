@@ -16,7 +16,7 @@ pub use builder::{FilterGroup, FilterHandler, QueryBuilder, SortHandler};
 pub use error::QueryBuilderError;
 pub use plan::{
     AppliedFilter, AppliedFilterGroup, AppliedSort, FilterConjunction, FilterGroupMember,
-    FilterMode, FilterOperator, IncludeKind, IncludePath, ResolvedPagination, ResolvedQueryPlan,
-    SortDirection,
+    FilterMode, FilterOperator, IncludeKind, IncludePath, RelationFilterMode, ResolvedPagination,
+    ResolvedQueryPlan, SortDirection,
 };
 pub use query_params::{PageRequest, ParseOptions, RawQueryParams};
