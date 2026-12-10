@@ -29,6 +29,19 @@ pub trait ColumnMap {
 /// Use this when you want the crate to handle exact/partial/custom filters and sorts, while you
 /// keep column mapping explicit in your code.
 pub fn apply_filters_and_sorts<M>(
+    select: Select<M::Entity>,
+    plan: &ResolvedQueryPlan<Select<M::Entity>>,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    reject_relation_filters(plan)?;
+    apply_filters_and_sorts_inner(select, plan, map)
+}
+
+/// Applies the filters and the sorts of the plan, without the relation filters.
+fn apply_filters_and_sorts_inner<M>(
     mut select: Select<M::Entity>,
     plan: &ResolvedQueryPlan<Select<M::Entity>>,
     map: &M,
@@ -37,8 +50,9 @@ where
     M: ColumnMap,
 {
     for filter in &plan.filters {
+        // The relation filters are applied by `apply_relation_filters`: the root column map
+        // does not know them.
         if filter.relation.is_some() {
-            // Relation-scoped filters are applied by apply_relation_filters.
             continue;
         }
         select = apply_filter(select, filter, map)?;
@@ -50,6 +64,22 @@ where
         select = apply_sort(select, sort, map)?;
     }
     Ok(select)
+}
+
+/// Rejects a plan that holds relation filters.
+///
+/// A relation filter needs the relation mapping of the application: applying the root filters
+/// alone would run the query without them.
+fn reject_relation_filters<E>(plan: &ResolvedQueryPlan<Select<E>>) -> Result<(), QueryBuilderError>
+where
+    E: EntityTrait,
+{
+    if plan.filters.iter().any(|filter| filter.relation.is_some()) {
+        return Err(QueryBuilderError::MalformedQuery(
+            "the plan holds relation filters: apply them with apply_relation_filters".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Applies a filter group as a single condition.
@@ -77,6 +107,19 @@ where
 
 /// Applies validated filters, sorts and root fields (`fields=id,name`) to a SeaORM `Select`.
 pub fn apply_plan<M>(
+    select: Select<M::Entity>,
+    plan: &ResolvedQueryPlan<Select<M::Entity>>,
+    map: &M,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+{
+    reject_relation_filters(plan)?;
+    apply_plan_inner(select, plan, map)
+}
+
+/// Applies the root filters, the sorts, the root fields and the pagination of the plan.
+fn apply_plan_inner<M>(
     mut select: Select<M::Entity>,
     plan: &ResolvedQueryPlan<Select<M::Entity>>,
     map: &M,
@@ -84,7 +127,7 @@ pub fn apply_plan<M>(
 where
     M: ColumnMap,
 {
-    select = apply_filters_and_sorts(select, plan, map)?;
+    select = apply_filters_and_sorts_inner(select, plan, map)?;
     if let Some(fields) = plan.fields.get(&None) {
         select = select.select_only();
         for field in fields {
@@ -92,6 +135,24 @@ where
         }
     }
     Ok(apply_pagination(select, plan))
+}
+
+/// Applies the whole plan: the root filters, the relation filters, the sorts, the root fields
+/// and the pagination.
+///
+/// It is the entry point for a plan that holds relation filters: the others reject it.
+pub fn apply_plan_with_relations<M, R>(
+    select: Select<M::Entity>,
+    plan: &ResolvedQueryPlan<Select<M::Entity>>,
+    map: &M,
+    relations: &R,
+) -> Result<Select<M::Entity>, QueryBuilderError>
+where
+    M: ColumnMap,
+    R: RelationFilterMap,
+{
+    let select = apply_relation_filters(select, plan, relations)?;
+    apply_plan_inner(select, plan, map)
 }
 
 /// Applies the plan's validated `page[number]`/`page[size]` as `LIMIT`/`OFFSET`.
@@ -193,14 +254,14 @@ pub trait RelationFilterMap {
 /// A filter whose name carries a relation path, such as `filter[posts.title]`, keeps the root
 /// rows that have a related row matching the values. The root filters of the plan are not
 /// touched: they are applied by [`apply_filters_and_sorts`].
-pub fn apply_relation_filters<E, M>(
+pub fn apply_relation_filters<E, R>(
     mut select: Select<E>,
     plan: &ResolvedQueryPlan<Select<E>>,
-    map: &M,
+    relations: &R,
 ) -> Result<Select<E>, QueryBuilderError>
 where
     E: EntityTrait,
-    M: RelationFilterMap,
+    R: RelationFilterMap,
 {
     for filter in &plan.filters {
         let Some(relation) = &filter.relation else {
@@ -208,7 +269,7 @@ where
         };
         let relation_path = relation.join(".");
         let mode = filter.relation_mode()?;
-        let subquery = map
+        let subquery = relations
             .relation_filter_subquery(&relation_path, filter.column(), mode, &filter.values)
             .ok_or_else(|| {
                 QueryBuilderError::MalformedQuery(format!(
@@ -231,10 +292,14 @@ pub fn relation_fields<'a, E>(
 where
     E: EntityTrait,
 {
+    let segments: Vec<&str> = relation.split('.').collect();
     let included = plan.includes.iter().any(|path| {
-        path.segments()
-            .first()
-            .is_some_and(|segment| segment == relation)
+        path.segments().len() == segments.len()
+            && path
+                .segments()
+                .iter()
+                .map(String::as_str)
+                .eq(segments.iter().copied())
     });
     if !included {
         return Err(QueryBuilderError::MalformedQuery(format!(
@@ -263,6 +328,11 @@ where
     Related: EntityTrait,
     M: ColumnMap<Entity = Related>,
 {
+    if fields.is_empty() {
+        return Err(QueryBuilderError::MalformedQuery(
+            "a relation cannot be selected without fields".to_string(),
+        ));
+    }
     let mut select = select.select_only();
     for field in fields {
         select = select.column(mapped_column::<M>(map, field, "relation field selection")?);
@@ -850,7 +920,7 @@ mod tests {
     fn a_relation_filter_becomes_a_correlated_exists() {
         let raw = RawQueryParams::parse("filter[posts.name]=x").unwrap();
         let plan = QueryBuilder::<Select<Entity>>::new()
-            .allow_filter("posts.name")
+            .allow_relation_filter("posts.name")
             .resolve(&raw)
             .unwrap();
 
@@ -859,11 +929,44 @@ mod tests {
         assert!(!s.contains("posts.name"), "sql: {s}");
     }
 
+    // #35 review: the root filters never ignore a relation filter silently.
+    #[test]
+    fn the_root_filters_reject_a_plan_with_relation_filters() {
+        let raw = RawQueryParams::parse("filter[posts.name]=x").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_relation_filter("posts.name")
+            .resolve(&raw)
+            .unwrap();
+
+        let err = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+
+        let err = apply_plan(Entity::find(), &plan, &Map).err().unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn the_combined_function_applies_the_relation_filters() {
+        let raw = RawQueryParams::parse("filter[posts.name]=x&filter[status]=active").unwrap();
+        let plan = QueryBuilder::<Select<Entity>>::new()
+            .allow_relation_filter("posts.name")
+            .allow_filter("status")
+            .resolve(&raw)
+            .unwrap();
+
+        let s =
+            sql(apply_plan_with_relations(Entity::find(), &plan, &Map, &RelationFilters).unwrap());
+        assert!(s.contains("EXISTS"), "sql: {s}");
+        assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
+    }
+
     #[test]
     fn a_relation_filter_without_a_mapping_is_rejected() {
         let raw = RawQueryParams::parse("filter[posts.name]=x").unwrap();
         let plan = QueryBuilder::<Select<Entity>>::new()
-            .allow_filter("posts.name")
+            .allow_relation_filter("posts.name")
             .resolve(&raw)
             .unwrap();
 
@@ -873,18 +976,25 @@ mod tests {
         assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
     }
 
+    // #39 review
     #[test]
-    fn the_root_filters_ignore_the_relation_scoped_filters() {
-        let raw = RawQueryParams::parse("filter[posts.name]=x&filter[status]=active").unwrap();
+    fn a_relation_select_without_fields_is_rejected() {
+        let err = relation_select(Entity::find(), &[], &Map).err().unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    // #39 review: the include paths match exactly.
+    #[test]
+    fn the_fields_of_a_nested_relation_need_the_nested_include() {
+        let raw = RawQueryParams::parse("include=author.posts&fields[author.posts]=id").unwrap();
         let plan = QueryBuilder::<Select<Entity>>::new()
-            .allow_filter("posts.name")
-            .allow_filter("status")
+            .allow_include("author.posts")
+            .allow_fields("author.posts", ["id"])
             .resolve(&raw)
             .unwrap();
 
-        let s = sql(apply_filters_and_sorts(Entity::find(), &plan, &Map).unwrap());
-        assert!(s.contains("\"status\" = 'active'"), "sql: {s}");
-        assert!(!s.contains("EXISTS"), "sql: {s}");
+        assert!(relation_fields(&plan, "author.posts").is_ok());
+        assert!(relation_fields(&plan, "author").is_err());
     }
 
     // #39

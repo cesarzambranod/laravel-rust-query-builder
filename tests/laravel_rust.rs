@@ -121,6 +121,37 @@ fn applies_filters_and_sorts_only_through_explicit_column_mapping() {
 }
 
 #[test]
+fn the_conjunction_of_a_group_decides_how_its_members_are_combined() {
+    let or_builder = QueryBuilder::<Builder<User>>::new()
+        .allow_filter("status")
+        .allow_filter("id")
+        .allow_filter_group("q", FilterGroup::or(["status", "id"]));
+    let or_plan = or_builder.resolve_str("filter[q]=John").unwrap();
+    let or_debug = format!(
+        "{:?}",
+        apply_filters_and_sorts(User::query(), &or_plan, &UserColumns).unwrap()
+    );
+
+    let and_builder = QueryBuilder::<Builder<User>>::new()
+        .allow_filter("status")
+        .allow_filter("id")
+        .allow_filter_group("q", FilterGroup::and(["status", "id"]));
+    let and_plan = and_builder.resolve_str("filter[q]=John").unwrap();
+    let and_debug = format!(
+        "{:?}",
+        apply_filters_and_sorts(User::query(), &and_plan, &UserColumns).unwrap()
+    );
+
+    // The OR group is an `any` of its members and the AND group is an `all` of them.
+    assert!(or_debug.contains("Condition(Any("), "or group: {or_debug}");
+    assert!(!or_debug.contains("Condition(All("), "or group: {or_debug}");
+    assert!(
+        and_debug.contains("Condition(All("),
+        "and group: {and_debug}"
+    );
+}
+
+#[test]
 fn a_filter_group_is_applied_as_one_condition() {
     let builder = QueryBuilder::<Builder<User>>::new()
         .allow_filter("status")
@@ -164,7 +195,7 @@ impl RelationMap<User> for UserRelationFilters {
 
 #[test]
 fn a_relation_filter_is_applied_through_the_relation_map() {
-    let builder = QueryBuilder::<Builder<User>>::new().allow_filter("posts.status");
+    let builder = QueryBuilder::<Builder<User>>::new().allow_relation_filter("posts.status");
     let plan = builder.resolve_str("filter[posts.status]=active").unwrap();
 
     assert_eq!(plan.filters[0].relation.as_ref().unwrap()[0], "posts");
