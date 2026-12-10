@@ -485,6 +485,29 @@ assert_eq!(plan.filters[0].field, "search");
 The public name stays the only thing the client can send: a name that is not registered is a
 `DisallowedFilter`. Registering a matching mode after the alias keeps it.
 
+### Nullable filters
+
+A filter that accepts an empty value opts in explicitly: `allow_nullable_filter` registers it, and
+the empty value reaches the plan and the handler like any other value, so the application decides
+what it means (a null column, an empty string, nothing at all).
+
+```rust
+use laravel_rust_query_builder::QueryBuilder;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let plan = QueryBuilder::<()>::new()
+    .allow_nullable_filter("name")
+    .resolve_str("filter[name]=")?;
+
+assert_eq!(plan.filters[0].values, [""]);
+# Ok(()) }
+```
+
+The default stays strict: a filter that did not opt in rejects an empty value with a
+`MalformedQuery`, because an empty value is never interpreted as "no filter". Spatie's
+`AllowedFilter::nullable` has the same purpose, but the crate keeps the opt-in per filter
+instead of changing the behaviour of every filter.
+
 ## Pagination
 
 Pagination is **denied by default**: a request with `page[...]` fails until you enable it.
@@ -898,7 +921,7 @@ status of every topic is one of:
 | `scope` filter | `AllowedFilter::scope` | `allow_scope_filter`, with the handler that builds the condition | Covered |
 | `trashed` filter | `AllowedFilter::trashed` | `allow_trashed_filter`, with the soft-delete column of the column map | Covered |
 | Alias (`internalName`) | `AllowedFilter::hasMacro` / internal name | `allow_filter_with_alias`, and the plan carries the internal name | Covered |
-| `nullable` filter | `AllowedFilter::nullable` | Not supported | Gap ([#45](https://github.com/cesarzambranod/laravel-rust-query-builder/issues/45)) |
+| `nullable` filter | `AllowedFilter::nullable` | `allow_nullable_filter`, with the strict default of the crate | Covered |
 | Required filter | Not available | `allow_required_filter`, with the `MissingRequiredFilter` error | Own extension |
 
 ### Sorts
@@ -1046,8 +1069,9 @@ knowing before you wire this into a public API.
 
 - Unknown filters, sorts, includes and fields are rejected with typed errors, never ignored.
 - The default filter registration is **exact**, not partial.
-- Empty lists are malformed: `sort=`, `filter[status]=`, `include=` and `fields[posts]=` are
-  errors.
+- Empty lists are malformed: `sort=`, `include=` and `fields[posts]=` are errors. An empty
+  filter value (`filter[status]=`) is an error too, unless the filter was registered with
+  `allow_nullable_filter`.
 - Malformed bracket syntax is rejected: `filter=status`, `filter[a][b]=x`, `sort[name]=asc`.
 - Include paths cannot contain empty segments: `posts..comments`, `.posts` and `posts.` are
   malformed.

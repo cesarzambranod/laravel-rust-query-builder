@@ -78,6 +78,8 @@ struct AllowedFilter<Ctx> {
     relation_scoped: bool,
     /// The internal name of the filter: the name the integration maps.
     alias: Option<String>,
+    /// Whether the filter accepts an empty value.
+    nullable: bool,
 }
 
 impl<Ctx> AllowedFilter<Ctx> {
@@ -90,6 +92,7 @@ impl<Ctx> AllowedFilter<Ctx> {
             required: false,
             relation_scoped: false,
             alias: None,
+            nullable: false,
         }
     }
 }
@@ -433,6 +436,25 @@ impl<Ctx> QueryBuilder<Ctx> {
         self
     }
 
+    /// Allows a filter that accepts an empty value.
+    ///
+    /// The empty value reaches the plan and the handler like any other value, so the application
+    /// decides what it means (a null column, an empty string, nothing at all). A filter that does
+    /// not opt in rejects an empty value with a `MalformedQuery`: an empty value is never
+    /// interpreted as "no filter".
+    ///
+    /// It is the counterpart of spatie/laravel-query-builder's `AllowedFilter::nullable`, with the
+    /// strict default of the crate.
+    pub fn allow_nullable_filter(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.nullable = true;
+        self
+    }
+
     /// Allows a filter that is scoped to a relation.
     ///
     /// The filter keeps the root rows that have a related row matching the values: the name
@@ -663,6 +685,16 @@ impl<Ctx> QueryBuilder<Ctx> {
             let delimiter = allowed.delimiter.or(self.value_delimiter);
             let mut effective: Vec<String> = Vec::new();
             for raw in values {
+                if raw.is_empty() {
+                    // An empty value is only accepted by a nullable filter (#45).
+                    if !allowed.nullable {
+                        return Err(QueryBuilderError::MalformedQuery(format!(
+                            "`{name}` must not be empty"
+                        )));
+                    }
+                    effective.push(String::new());
+                    continue;
+                }
                 effective.extend(split_values(raw, delimiter, name)?);
             }
             effective.retain(|value| !allowed.ignored.iter().any(|ignored| ignored == value));
@@ -2582,6 +2614,65 @@ mod tests {
             .unwrap();
 
         assert_eq!(plan.groups[0].members[0].field, "search");
+    }
+
+    // #45
+    #[test]
+    fn a_filter_that_is_not_nullable_rejects_an_empty_value() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params("filter[status]="))
+            .err()
+            .unwrap();
+        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    }
+
+    #[test]
+    fn a_nullable_filter_accepts_an_empty_value() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_nullable_filter("status")
+            .resolve(&params("filter[status]="))
+            .unwrap();
+
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].values, [""]);
+    }
+
+    #[test]
+    fn a_nullable_filter_keeps_the_flag_when_the_mode_changes() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_nullable_filter("status")
+            .allow_partial_filter("status")
+            .resolve(&params("filter[status]="))
+            .unwrap();
+
+        assert_eq!(plan.filters[0].values, [""]);
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+    }
+
+    #[test]
+    fn a_nullable_filter_reaches_the_handler() {
+        struct Handler;
+        impl FilterHandler<FakeQuery> for Handler {
+            fn apply(
+                &self,
+                ctx: &mut FakeQuery,
+                field: &str,
+                values: &[String],
+            ) -> Result<(), QueryBuilderError> {
+                ctx.calls.push(format!("{field}={}", values.join(",")));
+                Ok(())
+            }
+        }
+
+        let builder = QueryBuilder::<FakeQuery>::new()
+            .allow_nullable_filter("status")
+            .allow_custom_filter("status", Handler);
+        let plan = builder.resolve(&params("filter[status]=")).unwrap();
+
+        let mut ctx = FakeQuery::default();
+        builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
+        assert_eq!(ctx.calls, ["status="]);
     }
 
     #[test]

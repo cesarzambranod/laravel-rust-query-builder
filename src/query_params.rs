@@ -194,14 +194,9 @@ impl RawQueryParams {
         let filter_prefix = bracket_prefix(&options.filter);
         if let Some(name) = parse_bracket_key(key, &filter_prefix, &options.filter)? {
             // The value is kept raw: the delimiter that splits it is configured in the builder,
-            // where the filter is already known (#36).
+            // where the filter is already known (#36). An empty value is kept too: the builder
+            // decides whether the filter accepts it (#45).
             let raw = value.trim();
-            if raw.is_empty() {
-                return Err(QueryBuilderError::MalformedQuery(format!(
-                    "`{}[{name}]` must not be empty",
-                    options.filter
-                )));
-            }
             self.filters.entry(name).or_default().push(raw.to_owned());
             return Ok(());
         }
@@ -447,9 +442,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_filter_value_list() {
-        let err = parse_err("filter[status]=");
-        assert!(matches!(err, QueryBuilderError::MalformedQuery(_)));
+    fn keeps_the_empty_filter_value() {
+        // #45: the builder decides whether an empty value is allowed (#36 moved the splitting
+        // to the builder for the same reason).
+        let params = parse("filter[status]=");
+        let status = params.filters.get("status").unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0], "");
     }
 
     #[test]
