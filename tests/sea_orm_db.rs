@@ -7,12 +7,13 @@
 )]
 
 use laravel_rust_query_builder::integrations::sea_orm::{
-    ColumnMap, apply_filters_and_sorts, apply_plan,
+    ColumnMap, RelationMap, apply_filters_and_sorts, apply_includes, apply_plan,
 };
 use laravel_rust_query_builder::{
     QueryBuilder, QueryBuilderError, RawQueryParams, ResolvedPagination, ResolvedQueryPlan,
 };
-use sea_orm::{Database, Schema, Select, entity::prelude::*};
+use sea_orm::sea_query::{BinOper, Expr, SelectStatement};
+use sea_orm::{Database, QueryOrder, QuerySelect, QueryTrait, Schema, Select, entity::prelude::*};
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "posts")]
@@ -21,10 +22,74 @@ pub struct Model {
     pub id: i32,
     pub status: String,
     pub name: String,
+    pub comments_count: Option<i32>,
+    pub comments_exists: Option<bool>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {}
+
+/// The related entity. It lives in its own module because the SeaORM derive macro only
+/// accepts a struct named `Model`.
+pub mod comments {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "comments")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub post_id: i32,
+        pub body: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Builds the correlated subqueries of the `comments` relation.
+struct Relations;
+
+impl RelationMap for Relations {
+    fn count_subquery(&self, relation: &str) -> Option<SelectStatement> {
+        match relation {
+            "comments" => Some(
+                comments::Entity::find()
+                    .select_only()
+                    .column_as(
+                        Expr::col(comments::Column::Id.as_column_ref()).count(),
+                        "count",
+                    )
+                    .filter(comments_of_the_current_post())
+                    .into_query(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn exists_subquery(&self, relation: &str) -> Option<SelectStatement> {
+        match relation {
+            "comments" => Some(
+                comments::Entity::find()
+                    .select_only()
+                    .column(comments::Column::Id)
+                    .filter(comments_of_the_current_post())
+                    .into_query(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// The correlation between the comments of a post and the post of the outer query.
+fn comments_of_the_current_post() -> sea_orm::Condition {
+    sea_orm::Condition::any().add(
+        Expr::col(comments::Column::PostId.as_column_ref())
+            .binary(BinOper::Equal, Expr::col(Column::Id.as_column_ref())),
+    )
+}
 
 impl ActiveModelBehavior for ActiveModel {}
 
@@ -55,11 +120,24 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
     db.execute(backend.build(&schema.create_table_from_entity(Entity)))
         .await
         .unwrap();
+    db.execute(backend.build(&schema.create_table_from_entity(comments::Entity)))
+        .await
+        .unwrap();
     db.execute_unprepared(
         "INSERT INTO posts (id, status, name) VALUES
          (1, 'active', 'john'),
          (2, 'active', 'jane'),
-         (3, 'inactive', 'bob')",
+         (3, 'inactive', 'bob'),
+         (4, 'draft', '100% pure'),
+         (5, 'draft', '100x pure')",
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared(
+        "INSERT INTO comments (id, post_id, body) VALUES
+         (1, 1, 'first'),
+         (2, 1, 'second'),
+         (3, 2, 'third')",
     )
     .await
     .unwrap();
@@ -106,6 +184,93 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
         .unwrap();
     let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![2]);
+
+    // #24: a partial filter ignores the case and escapes the LIKE metacharacters.
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_partial_filter("name")
+        .resolve_str("filter[name]=JO")
+        .unwrap();
+    let rows = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![1]);
+
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_partial_filter("name")
+        .resolve_str("filter[name]=100%25")
+        .unwrap();
+    let rows = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![4]);
+
+    // #27: the anchored patterns do not match in the middle.
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_begins_with_filter("name")
+        .resolve_str("filter[name]=joh")
+        .unwrap();
+    let rows = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![1]);
+
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_ends_with_filter("name")
+        .resolve_str("filter[name]=ohn")
+        .unwrap();
+    let rows = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![1]);
+
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_begins_with_filter("name")
+        .resolve_str("filter[name]=ohn")
+        .unwrap();
+    let rows = apply_filters_and_sorts(Entity::find(), &plan, &Map)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let ids: Vec<i32> = rows.into_iter().map(|r| r.id).collect();
+    assert!(ids.is_empty());
+
+    // #26: the count and the exists include are projected next to the root row.
+    let plan = QueryBuilder::<Select<Entity>>::new()
+        .allow_count_include("comments")
+        .allow_exists_include("comments")
+        .resolve_str("include=commentsCount,commentsExists")
+        .unwrap();
+    let rows = apply_includes(Entity::find().order_by_asc(Column::Id), &plan, &Relations)
+        .unwrap()
+        .all(db)
+        .await
+        .unwrap();
+    let counts: Vec<Option<i32>> = rows.iter().map(|row| row.comments_count).collect();
+    let exists: Vec<Option<bool>> = rows.iter().map(|row| row.comments_exists).collect();
+    assert_eq!(counts, [Some(2), Some(1), Some(0), Some(0), Some(0)]);
+    assert_eq!(
+        exists,
+        [
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(false)
+        ]
+    );
 
     // Regression: a plan built outside the builder must never panic when it reaches the database.
     let out_of_range = ResolvedQueryPlan {

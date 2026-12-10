@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.0 - 2026-12-09
+
+### Added
+
+- Comparison operators for filters: `FilterOperator` (`=`, `<>`, `<`, `<=`, `>`, `>=`),
+  `FilterMode::Operator` and `QueryBuilder::allow_filter_with_operator`. The operator is
+  registered by the application, never chosen by the client.
+- The three partial matching modes are now distinguishable: `FilterMode::Partial`,
+  `FilterMode::BeginsWith` and `FilterMode::EndsWith`, with `allow_begins_with_filter` and
+  `allow_ends_with_filter`.
+- Default and ignored filter values: `QueryBuilder::allow_filter_with_default` and
+  `allow_filter_ignoring`. Ignored values are dropped with a strict comparison, and a filter
+  whose values are all ignored is not applied.
+- Count and exists includes: `IncludeKind`, `QueryBuilder::allow_count_include` and
+  `allow_exists_include`, with the `include=postsCount`/`include=postsExists` request syntax.
+- SeaORM `apply_includes` and the `RelationMap` trait, to project the count and the exists
+  subqueries with the Laravel aliases (`comments_count`, `comments_exists`).
+- Laravel Rust `RelationMap::include_count` and `include_exists`, mapped to `with_count` and
+  `with_exists`.
+
+### Changed
+
+- Partial filters are case insensitive and escape the `LIKE` metacharacters (\`, `%` and `_`),
+  like spatie/laravel-query-builder. The SeaORM adapter emits
+  `LOWER(column) LIKE LOWER(?) ESCAPE '\\'`; the Laravel Rust adapter already escaped and
+  lowered them.
+- The `begins_with` and `ends_with` modes are case insensitive and escaped in both adapters.
+- `!=` with several values is a `NOT IN` in SeaORM and a `NOT (IN (...))` in Laravel Rust, the
+  predicate its query builder exposes.
+
 ## 0.5.1 - 2026-12-09
 
 ### Fixed

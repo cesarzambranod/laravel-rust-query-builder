@@ -16,7 +16,7 @@ use laravel_rust_query_builder::integrations::laravel_rust::{
     resolve_request,
 };
 use laravel_rust_query_builder::{
-    QueryBuilder, QueryBuilderError, ResolvedPagination, ResolvedQueryPlan,
+    FilterOperator, QueryBuilder, QueryBuilderError, ResolvedPagination, ResolvedQueryPlan,
 };
 
 #[model]
@@ -215,6 +215,24 @@ impl RelationMap<User> for UserRelations {
             _ => None,
         }
     }
+
+    fn include_count(
+        &self,
+        query: Builder<User>,
+        path: &laravel_rust_query_builder::IncludePath,
+    ) -> Option<Builder<User>> {
+        self.calls.borrow_mut().push(path.segments().to_vec());
+        Some(query.with_count(User::posts))
+    }
+
+    fn include_exists(
+        &self,
+        query: Builder<User>,
+        path: &laravel_rust_query_builder::IncludePath,
+    ) -> Option<Builder<User>> {
+        self.calls.borrow_mut().push(path.segments().to_vec());
+        Some(query.with_exists(User::posts))
+    }
 }
 
 #[test]
@@ -235,6 +253,81 @@ fn applies_root_and_nested_includes_through_typed_relations() {
             vec!["posts".to_string()],
             vec!["posts".to_string(), "comments".to_string()]
         ]
+    );
+}
+
+#[test]
+fn applies_comparison_operators_to_the_query() {
+    let cases = [
+        (FilterOperator::Equal, "Eq"),
+        (FilterOperator::NotEqual, "Ne"),
+        (FilterOperator::LessThan, "Lt"),
+        (FilterOperator::LessThanOrEqual, "Le"),
+        (FilterOperator::GreaterThan, "Gt"),
+        (FilterOperator::GreaterThanOrEqual, "Ge"),
+    ];
+    for (operator, symbol) in cases {
+        let builder =
+            QueryBuilder::<Builder<User>>::new().allow_filter_with_operator("id", operator);
+        let plan = builder.resolve_str("filter[id]=7").unwrap();
+
+        let query = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap();
+        let debug = format!("{query:?}");
+
+        assert!(
+            debug.contains(symbol),
+            "operator {operator:?} debug: {debug}"
+        );
+    }
+}
+
+#[test]
+fn not_equal_with_several_values_becomes_not_in() {
+    let builder = QueryBuilder::<Builder<User>>::new()
+        .allow_filter_with_operator("id", FilterOperator::NotEqual);
+    let plan = builder.resolve_str("filter[id]=7,8").unwrap();
+
+    let query = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap();
+    let debug = format!("{query:?}");
+
+    // Laravel Rust renders the predicate as NOT (IN (...)), the same one as NOT IN.
+    assert!(debug.contains("Not("), "debug: {debug}");
+    assert!(debug.contains("In("), "debug: {debug}");
+}
+
+#[test]
+fn applies_begins_with_and_ends_with_filters() {
+    let builder = QueryBuilder::<Builder<User>>::new()
+        .allow_begins_with_filter("status")
+        .allow_ends_with_filter("status");
+    let plan = builder
+        .resolve_str("filter[status]=act&filter[status]=ive")
+        .unwrap();
+
+    let query = apply_filters_and_sorts(User::query(), &plan, &UserColumns).unwrap();
+    let debug = format!("{query:?}");
+
+    assert!(debug.contains("act"), "debug: {debug}");
+    assert!(debug.contains("ive"), "debug: {debug}");
+}
+
+#[test]
+fn applies_count_and_exists_includes_through_typed_relations() {
+    let builder = QueryBuilder::<Builder<User>>::new()
+        .allow_count_include("posts")
+        .allow_exists_include("posts");
+    let plan = builder
+        .resolve_str("include=postsCount,postsExists")
+        .unwrap();
+    let relations = UserRelations {
+        calls: RefCell::new(Vec::new()),
+    };
+
+    let _query = apply_includes(User::query(), &plan, &relations).unwrap();
+
+    assert_eq!(
+        *relations.calls.borrow(),
+        vec![vec!["posts".to_string()], vec!["posts".to_string()]]
     );
 }
 

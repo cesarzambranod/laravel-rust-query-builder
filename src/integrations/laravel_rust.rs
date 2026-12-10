@@ -3,14 +3,14 @@
 //! The feature depends on Laravel Rust 0.2.0. Applications must enable a database driver on
 //! their Laravel Rust dependency; this adapter deliberately does not choose one.
 
-use laravel::db::{Builder, Expr, any};
+use laravel::db::{Builder, Expr, all, any};
 use laravel::http::Request;
 
 use crate::QueryBuilder;
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, IncludePath, MAX_PAGINATION_VALUE, ResolvedQueryPlan,
-    SortDirection,
+    AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
+    MAX_PAGINATION_VALUE, ResolvedQueryPlan, SortDirection,
 };
 
 /// Resolves the raw query string from a Laravel Rust request with the core parser and allowlists.
@@ -77,6 +77,50 @@ where
                 .map(|value| column.clone().contains(value)));
             Ok(query.filter(condition))
         }
+        FilterMode::BeginsWith => {
+            let column = mapped_column(map, &filter.field, "filter")?;
+            let condition = any(filter
+                .values
+                .iter()
+                .map(|value| column.clone().starts_with(value)));
+            Ok(query.filter(condition))
+        }
+        FilterMode::EndsWith => {
+            let column = mapped_column(map, &filter.field, "filter")?;
+            let condition = any(filter
+                .values
+                .iter()
+                .map(|value| column.clone().ends_with(value)));
+            Ok(query.filter(condition))
+        }
+        FilterMode::Operator { operator } => {
+            let column = mapped_column(map, &filter.field, "filter")?;
+            let values = filter.values.iter().map(|value| value.as_str());
+            let condition = match operator {
+                FilterOperator::Equal => any(values.map(|value| column.clone().eq(value))),
+                FilterOperator::NotEqual => match filter.values.as_slice() {
+                    [one] => column.ne(one.as_str()),
+                    many => column.is_not_in(many.iter().map(|value| value.as_str())),
+                },
+                FilterOperator::LessThan => all(filter
+                    .values
+                    .iter()
+                    .map(|value| column.clone().lt(value.as_str()))),
+                FilterOperator::LessThanOrEqual => all(filter
+                    .values
+                    .iter()
+                    .map(|value| column.clone().le(value.as_str()))),
+                FilterOperator::GreaterThan => all(filter
+                    .values
+                    .iter()
+                    .map(|value| column.clone().gt(value.as_str()))),
+                FilterOperator::GreaterThanOrEqual => all(filter
+                    .values
+                    .iter()
+                    .map(|value| column.clone().ge(value.as_str()))),
+            };
+            Ok(query.filter(condition))
+        }
         FilterMode::Custom(handler) => {
             handler.apply(&mut query, &filter.field, &filter.values)?;
             Ok(query)
@@ -112,6 +156,18 @@ where
 pub trait RelationMap<M> {
     /// Applies one exact include path, or returns `None` when it is not mapped.
     fn include(&self, query: Builder<M>, path: &IncludePath) -> Option<Builder<M>>;
+
+    /// Applies a count include (`include=postsCount`), or returns `None` when it is not mapped.
+    fn include_count(&self, query: Builder<M>, path: &IncludePath) -> Option<Builder<M>> {
+        let _ = (query, path);
+        None
+    }
+
+    /// Applies an exists include (`include=postsExists`), or returns `None` when it is not mapped.
+    fn include_exists(&self, query: Builder<M>, path: &IncludePath) -> Option<Builder<M>> {
+        let _ = (query, path);
+        None
+    }
 }
 
 /// Applies the plan's validated `page[number]`/`page[size]` as `LIMIT`/`OFFSET`.
@@ -149,7 +205,12 @@ where
 {
     for include in &plan.includes {
         let path = include.segments().join(".");
-        query = map.include(query, include).ok_or_else(|| {
+        let mapped = match include.kind() {
+            IncludeKind::Relation => map.include(query, include),
+            IncludeKind::Count => map.include_count(query, include),
+            IncludeKind::Exists => map.include_exists(query, include),
+        };
+        query = mapped.ok_or_else(|| {
             QueryBuilderError::MalformedQuery(format!(
                 "no Laravel Rust relation mapping for `{path}`"
             ))

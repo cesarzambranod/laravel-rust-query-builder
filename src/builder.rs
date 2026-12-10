@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::error::QueryBuilderError;
 use crate::plan::{
-    AppliedFilter, AppliedSort, FilterMode, IncludePath, MAX_PAGINATION_VALUE, ResolvedPagination,
-    ResolvedQueryPlan, SortDirection,
+    AppliedFilter, AppliedSort, FilterMode, FilterOperator, IncludeKind, IncludePath,
+    MAX_PAGINATION_VALUE, ResolvedPagination, ResolvedQueryPlan, SortDirection,
 };
 use crate::query_params::RawQueryParams;
 
@@ -38,11 +38,28 @@ enum AllowedSort<Ctx> {
     Custom(Arc<dyn SortHandler<Ctx>>),
 }
 
+/// A filter registered in the allowlist, with its optional default and ignored values.
+struct AllowedFilter<Ctx> {
+    mode: FilterMode<Ctx>,
+    default: Option<String>,
+    ignored: Vec<String>,
+}
+
+impl<Ctx> AllowedFilter<Ctx> {
+    fn with_mode(mode: FilterMode<Ctx>) -> Self {
+        Self {
+            mode,
+            default: None,
+            ignored: Vec::new(),
+        }
+    }
+}
+
 /// Validates [`RawQueryParams`] against allowlists and produces a [`ResolvedQueryPlan`].
 pub struct QueryBuilder<Ctx> {
-    allowed_filters: BTreeMap<String, FilterMode<Ctx>>,
+    allowed_filters: BTreeMap<String, AllowedFilter<Ctx>>,
     allowed_sorts: BTreeMap<String, AllowedSort<Ctx>>,
-    allowed_includes: BTreeSet<Vec<String>>,
+    allowed_includes: BTreeMap<Vec<String>, BTreeSet<IncludeKind>>,
     allowed_fields: BTreeMap<Option<String>, BTreeSet<String>>,
     default_sorts: Vec<String>,
     pagination_enabled: bool,
@@ -62,7 +79,7 @@ impl<Ctx> QueryBuilder<Ctx> {
         Self {
             allowed_filters: BTreeMap::new(),
             allowed_sorts: BTreeMap::new(),
-            allowed_includes: BTreeSet::new(),
+            allowed_includes: BTreeMap::new(),
             allowed_fields: BTreeMap::new(),
             default_sorts: Vec::new(),
             pagination_enabled: false,
@@ -73,14 +90,48 @@ impl<Ctx> QueryBuilder<Ctx> {
 
     /// Allows an exact-match filter.
     pub fn allow_filter(mut self, name: impl Into<String>) -> Self {
-        self.allowed_filters.insert(name.into(), FilterMode::Exact);
+        self.allowed_filters
+            .insert(name.into(), AllowedFilter::with_mode(FilterMode::Exact));
         self
     }
 
     /// Allows a partial-match filter. The integration builds the matching pattern.
     pub fn allow_partial_filter(mut self, name: impl Into<String>) -> Self {
         self.allowed_filters
-            .insert(name.into(), FilterMode::Partial);
+            .insert(name.into(), AllowedFilter::with_mode(FilterMode::Partial));
+        self
+    }
+
+    /// Allows a filter whose values must match the beginning of the column.
+    pub fn allow_begins_with_filter(mut self, name: impl Into<String>) -> Self {
+        self.allowed_filters.insert(
+            name.into(),
+            AllowedFilter::with_mode(FilterMode::BeginsWith),
+        );
+        self
+    }
+
+    /// Allows a filter whose values must match the end of the column.
+    pub fn allow_ends_with_filter(mut self, name: impl Into<String>) -> Self {
+        self.allowed_filters
+            .insert(name.into(), AllowedFilter::with_mode(FilterMode::EndsWith));
+        self
+    }
+
+    /// Allows a filter compared with an explicit comparison operator.
+    ///
+    /// The operator comes from the application, never from the request: the client only sends the
+    /// values. This mirrors the operator of spatie/laravel-query-builder, without the dynamic
+    /// variant that would let the client choose a fragment of the query.
+    pub fn allow_filter_with_operator(
+        mut self,
+        name: impl Into<String>,
+        operator: FilterOperator,
+    ) -> Self {
+        self.allowed_filters.insert(
+            name.into(),
+            AllowedFilter::with_mode(FilterMode::Operator { operator }),
+        );
         self
     }
 
@@ -90,8 +141,51 @@ impl<Ctx> QueryBuilder<Ctx> {
         name: impl Into<String>,
         handler: impl FilterHandler<Ctx> + 'static,
     ) -> Self {
-        self.allowed_filters
-            .insert(name.into(), FilterMode::Custom(Arc::new(handler)));
+        self.allowed_filters.insert(
+            name.into(),
+            AllowedFilter::with_mode(FilterMode::Custom(Arc::new(handler))),
+        );
+        self
+    }
+
+    /// Applies a value when the filter is absent from the request.
+    ///
+    /// A value sent by the client wins over the default. This mirrors the default of
+    /// spatie/laravel-query-builder.
+    pub fn allow_filter_with_default(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.default = Some(value.into());
+        self
+    }
+
+    /// Drops the given values from the filter.
+    ///
+    /// The comparison is strict: only the exact values registered here are ignored. When every
+    /// value of the filter is ignored, the filter is not applied at all. This mirrors the ignore
+    /// of spatie/laravel-query-builder.
+    pub fn allow_filter_ignoring<I, S>(mut self, name: impl Into<String>, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let name = name.into();
+        let ignored: Vec<String> = values
+            .into_iter()
+            .map(|value| value.as_ref().to_owned())
+            .collect();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.ignored.extend(ignored);
         self
     }
 
@@ -113,10 +207,33 @@ impl<Ctx> QueryBuilder<Ctx> {
     }
 
     /// Allows an include path such as `posts.comments`.
-    pub fn allow_include(mut self, path: impl Into<String>) -> Self {
+    pub fn allow_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Relation)
+    }
+
+    /// Allows a count include, requested as `include=postsCount`.
+    ///
+    /// The count is projected next to the root row, like `withCount` in Laravel. Only relations
+    /// of the root resource can be counted.
+    pub fn allow_count_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Count)
+    }
+
+    /// Allows an exists include, requested as `include=postsExists`.
+    ///
+    /// The check is projected next to the root row, like `withExists` in Laravel. Only relations
+    /// of the root resource can be checked.
+    pub fn allow_exists_include(self, path: impl Into<String>) -> Self {
+        self.allow_include_kind(path, IncludeKind::Exists)
+    }
+
+    fn allow_include_kind(mut self, path: impl Into<String>, kind: IncludeKind) -> Self {
         let path = path.into();
         if let Ok(segments) = split_include_path(&path) {
-            self.allowed_includes.insert(segments);
+            self.allowed_includes
+                .entry(segments)
+                .or_default()
+                .insert(kind);
         }
         self
     }
@@ -249,20 +366,51 @@ impl<Ctx> QueryBuilder<Ctx> {
         &self,
         params: &RawQueryParams,
     ) -> Result<Vec<AppliedFilter<Ctx>>, QueryBuilderError> {
-        let mut out = Vec::with_capacity(params.filters.len());
+        let mut resolved: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
         for (name, values) in &params.filters {
-            let mode = self
+            let allowed = self
                 .allowed_filters
                 .get(name)
-                .ok_or_else(|| QueryBuilderError::DisallowedFilter(name.clone()))?
-                .clone();
-            if let FilterMode::Custom(handler) = &mode {
-                handler.validate(name, values)?;
+                .ok_or_else(|| QueryBuilderError::DisallowedFilter(name.clone()))?;
+            let effective: Vec<String> = values
+                .iter()
+                .filter(|value| !allowed.ignored.iter().any(|ignored| ignored == *value))
+                .cloned()
+                .collect();
+            if effective.is_empty() {
+                continue;
             }
+            if let FilterMode::Custom(handler) = &allowed.mode {
+                handler.validate(name, &effective)?;
+            }
+            resolved.insert(name.clone(), effective);
+        }
+
+        for (name, allowed) in &self.allowed_filters {
+            if params.filters.contains_key(name) {
+                continue;
+            }
+            let Some(default) = &allowed.default else {
+                continue;
+            };
+            if let FilterMode::Custom(handler) = &allowed.mode {
+                handler.validate(name, std::slice::from_ref(default))?;
+            }
+            resolved.insert(name.clone(), vec![default.clone()]);
+        }
+
+        let mut out = Vec::with_capacity(resolved.len());
+        for (field, values) in resolved {
+            let mode = self
+                .allowed_filters
+                .get(&field)
+                .map(|allowed| allowed.mode.clone())
+                .unwrap_or(FilterMode::Exact);
             out.push(AppliedFilter {
-                field: name.clone(),
+                field,
                 mode,
-                values: values.clone(),
+                values,
             });
         }
         Ok(out)
@@ -316,14 +464,49 @@ impl<Ctx> QueryBuilder<Ctx> {
                     "include `{raw}` contains an empty path segment"
                 ))
             })?;
-            if !self.allowed_includes.contains(&segments) {
-                return Err(QueryBuilderError::DisallowedInclude(raw.clone()));
-            }
-            if seen.insert(segments.clone()) {
-                out.push(IncludePath::new(segments));
+            let resolved = self
+                .resolve_include(&segments)
+                .ok_or_else(|| QueryBuilderError::DisallowedInclude(raw.clone()))?;
+            if seen.insert(resolved.clone()) {
+                out.push(resolved);
             }
         }
         Ok(out)
+    }
+
+    /// Resolves one requested include to an allowed path and kind.
+    ///
+    /// A requested path matches when it is allowed as a relation, or when it ends with the
+    /// `Count` or `Exists` suffix of an allowed root relation.
+    fn resolve_include(&self, segments: &[String]) -> Option<IncludePath> {
+        if let Some(kinds) = self.allowed_includes.get(segments)
+            && kinds.contains(&IncludeKind::Relation)
+        {
+            return Some(IncludePath::new(segments.to_vec()));
+        }
+
+        let (last, rest) = segments.split_last()?;
+        if !rest.is_empty() {
+            return None;
+        }
+        for (suffix, kind) in [
+            ("Count", IncludeKind::Count),
+            ("Exists", IncludeKind::Exists),
+        ] {
+            let Some(base) = last.strip_suffix(suffix) else {
+                continue;
+            };
+            if base.is_empty() {
+                continue;
+            }
+            let base_path = vec![base.to_owned()];
+            if let Some(kinds) = self.allowed_includes.get(&base_path)
+                && kinds.contains(&kind)
+            {
+                return Some(IncludePath::with_kind(base_path, kind));
+            }
+        }
+        None
     }
 
     fn resolve_pagination(
@@ -439,6 +622,11 @@ impl<Ctx> Clone for FilterMode<Ctx> {
         match self {
             Self::Exact => Self::Exact,
             Self::Partial => Self::Partial,
+            Self::BeginsWith => Self::BeginsWith,
+            Self::EndsWith => Self::EndsWith,
+            Self::Operator { operator } => Self::Operator {
+                operator: *operator,
+            },
             Self::Custom(handler) => Self::Custom(Arc::clone(handler)),
         }
     }
@@ -475,7 +663,7 @@ mod tests {
 
     use super::*;
     use crate::error::QueryBuilderError;
-    use crate::plan::{FilterMode, ResolvedPagination, SortDirection};
+    use crate::plan::{FilterMode, FilterOperator, IncludeKind, ResolvedPagination, SortDirection};
     use crate::query_params::RawQueryParams;
 
     #[derive(Default)]
@@ -1063,5 +1251,163 @@ mod tests {
         let mut ctx = FakeQuery::default();
         builder.apply_custom_handlers(&mut ctx, &plan).unwrap();
         assert_eq!(ctx.calls, ["status=ok"]);
+    }
+
+    // #25
+    #[test]
+    fn allows_every_comparison_operator() {
+        for operator in [
+            FilterOperator::Equal,
+            FilterOperator::NotEqual,
+            FilterOperator::LessThan,
+            FilterOperator::LessThanOrEqual,
+            FilterOperator::GreaterThan,
+            FilterOperator::GreaterThanOrEqual,
+        ] {
+            let plan = QueryBuilder::<FakeQuery>::new()
+                .allow_filter_with_operator("salary", operator)
+                .resolve(&params("filter[salary]=300"))
+                .unwrap();
+            assert_eq!(plan.filters.len(), 1);
+            assert_eq!(plan.filters[0].field, "salary");
+            assert_eq!(plan.filters[0].operator(), Some(operator));
+        }
+    }
+
+    #[test]
+    fn rejects_a_disallowed_filter_registered_with_an_operator() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_operator("salary", FilterOperator::GreaterThan)
+            .resolve(&params("filter[role]=admin"))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::DisallowedFilter("role".into()));
+    }
+
+    #[test]
+    fn a_filter_registered_with_an_operator_keeps_its_values() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_operator("salary", FilterOperator::LessThan)
+            .resolve(&params("filter[salary]=100,200"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["100", "200"]);
+    }
+
+    // #27
+    #[test]
+    fn distinguishes_the_three_partial_matching_modes() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("anywhere")
+            .allow_begins_with_filter("prefix")
+            .allow_ends_with_filter("suffix")
+            .resolve(&params(
+                "filter[anywhere]=a&filter[prefix]=b&filter[suffix]=c",
+            ))
+            .unwrap();
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+        assert!(matches!(plan.filters[1].mode, FilterMode::BeginsWith));
+        assert!(matches!(plan.filters[2].mode, FilterMode::EndsWith));
+    }
+
+    // #26
+    #[test]
+    fn resolves_count_and_exists_includes() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_count_include("posts")
+            .allow_exists_include("posts")
+            .resolve(&params("include=postsCount,postsExists"))
+            .unwrap();
+        assert_eq!(plan.includes.len(), 2);
+        assert_eq!(plan.includes[0].segments(), ["posts"]);
+        assert_eq!(plan.includes[0].kind(), IncludeKind::Count);
+        assert_eq!(plan.includes[1].segments(), ["posts"]);
+        assert_eq!(plan.includes[1].kind(), IncludeKind::Exists);
+    }
+
+    #[test]
+    fn rejects_a_count_include_that_is_not_allowed() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_include("posts")
+            .resolve(&params("include=postsCount"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::DisallowedInclude("postsCount".into())
+        );
+    }
+
+    #[test]
+    fn a_relation_include_stays_a_relation() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_include("posts")
+            .allow_count_include("posts")
+            .resolve(&params("include=posts"))
+            .unwrap();
+        assert_eq!(plan.includes[0].kind(), IncludeKind::Relation);
+    }
+
+    // #28
+    #[test]
+    fn applies_the_default_value_when_the_filter_is_absent() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_default("status", "active")
+            .resolve(&params(""))
+            .unwrap();
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].field, "status");
+        assert_eq!(plan.filters[0].values, ["active"]);
+    }
+
+    #[test]
+    fn the_requested_value_wins_over_the_default_value() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_default("status", "active")
+            .resolve(&params("filter[status]=pending"))
+            .unwrap();
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].values, ["pending"]);
+    }
+
+    #[test]
+    fn discards_only_the_ignored_values() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_ignoring("status", ["all"])
+            .resolve(&params("filter[status]=active,all"))
+            .unwrap();
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].values, ["active"]);
+    }
+
+    #[test]
+    fn skips_the_filter_when_every_value_is_ignored() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_ignoring("status", ["all", "none"])
+            .resolve(&params("filter[status]=all,none"))
+            .unwrap();
+        assert!(plan.filters.is_empty());
+    }
+
+    #[test]
+    fn ignores_values_strictly() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_ignoring("status", ["all"])
+            .resolve(&params("filter[status]=ALL,all"))
+            .unwrap();
+        assert_eq!(plan.filters[0].values, ["ALL"]);
+    }
+
+    #[test]
+    fn a_default_filter_is_not_applied_twice() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter_with_default("status", "active")
+            .allow_filter_with_default("kind", "post")
+            .resolve(&params("filter[kind]=page"))
+            .unwrap();
+        assert_eq!(plan.filters.len(), 2);
+        assert_eq!(plan.filters[0].field, "kind");
+        assert_eq!(plan.filters[0].values, ["page"]);
+        assert_eq!(plan.filters[1].field, "status");
+        assert_eq!(plan.filters[1].values, ["active"]);
     }
 }
