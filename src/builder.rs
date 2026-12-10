@@ -45,6 +45,8 @@ struct AllowedFilter<Ctx> {
     ignored: Vec<String>,
     /// The delimiter that splits the values of this filter; `None` uses the global one.
     delimiter: Option<char>,
+    /// Whether the request must contain this filter.
+    required: bool,
 }
 
 impl<Ctx> AllowedFilter<Ctx> {
@@ -54,6 +56,7 @@ impl<Ctx> AllowedFilter<Ctx> {
             default: None,
             ignored: Vec::new(),
             delimiter: None,
+            required: false,
         }
     }
 }
@@ -217,6 +220,24 @@ impl<Ctx> QueryBuilder<Ctx> {
             .entry(name)
             .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
         entry.delimiter = Some(delimiter);
+        self
+    }
+
+    /// Allows a filter that the request must contain.
+    ///
+    /// The resolution fails with [`QueryBuilderError::MissingRequiredFilter`] when the parameter
+    /// is absent from the request. A default value does not replace the requirement: the client
+    /// must send the parameter.
+    ///
+    /// This is an own extension, not parity with spatie/laravel-query-builder: Spatie 7.3.10 has
+    /// no `required()` filter.
+    pub fn allow_required_filter(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let entry = self
+            .allowed_filters
+            .entry(name)
+            .or_insert_with(|| AllowedFilter::with_mode(FilterMode::Exact));
+        entry.required = true;
         self
     }
 
@@ -418,6 +439,12 @@ impl<Ctx> QueryBuilder<Ctx> {
                 handler.validate(name, &effective)?;
             }
             resolved.insert(name.clone(), effective);
+        }
+
+        for (name, allowed) in &self.allowed_filters {
+            if allowed.required && !params.filters.contains_key(name) {
+                return Err(QueryBuilderError::MissingRequiredFilter(name.clone()));
+            }
         }
 
         for (name, allowed) in &self.allowed_filters {
@@ -1475,6 +1502,61 @@ mod tests {
         let builder = QueryBuilder::<FakeQuery>::default();
         let err = builder.resolve_str("filter[age]=21").err().unwrap();
         assert_eq!(err, QueryBuilderError::DisallowedFilter("age".into()));
+    }
+
+    // #40
+    #[test]
+    fn a_required_filter_that_is_absent_is_rejected() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_required_filter("tenant")
+            .resolve(&params(""))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            QueryBuilderError::MissingRequiredFilter("tenant".into())
+        );
+    }
+
+    #[test]
+    fn a_required_filter_that_is_present_behaves_like_any_other_filter() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_required_filter("tenant")
+            .resolve(&params("filter[tenant]=acme"))
+            .unwrap();
+        assert_eq!(plan.filters.len(), 1);
+        assert_eq!(plan.filters[0].field, "tenant");
+        assert_eq!(plan.filters[0].values, ["acme"]);
+    }
+
+    #[test]
+    fn a_required_filter_keeps_its_mode_when_it_is_registered_later() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_required_filter("name")
+            .allow_partial_filter("name")
+            .resolve(&params("filter[name]=acme"))
+            .unwrap();
+        assert!(matches!(plan.filters[0].mode, FilterMode::Partial));
+    }
+
+    #[test]
+    fn a_required_filter_keeps_the_requirement_when_the_mode_is_registered_later() {
+        let err = QueryBuilder::<FakeQuery>::new()
+            .allow_partial_filter("name")
+            .allow_required_filter("name")
+            .resolve(&params(""))
+            .err()
+            .unwrap();
+        assert_eq!(err, QueryBuilderError::MissingRequiredFilter("name".into()));
+    }
+
+    #[test]
+    fn a_filter_that_is_not_required_is_never_rejected_for_being_absent() {
+        let plan = QueryBuilder::<FakeQuery>::new()
+            .allow_filter("status")
+            .resolve(&params(""))
+            .unwrap();
+        assert!(plan.filters.is_empty());
     }
 
     // #36

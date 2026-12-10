@@ -576,6 +576,7 @@ variant names the rejected identifier and never reveals the allowlist.
 | Variant | Typical status | Meaning |
 | --- | --- | --- |
 | `DisallowedFilter`, `DisallowedSort`, `DisallowedInclude`, `DisallowedField`, `DisallowedPagination` | `400 Bad Request` | The client asked for something that is not allowed |
+| `MissingRequiredFilter` | `400 Bad Request` | The client did not send a filter the request must contain |
 | `MalformedQuery` | `400 Bad Request` | The query string itself is broken |
 | `InvalidFilterValue`, `InvalidPaginationValue` | `422 Unprocessable Entity` | The name is allowed but the value is not |
 | `UnmappedColumn` | `500 Internal Server Error` | Your `ColumnMap` is missing an entry: a server bug, not client input |
@@ -590,6 +591,7 @@ fn status_code(error: &QueryBuilderError) -> u16 {
         | QueryBuilderError::DisallowedInclude(_)
         | QueryBuilderError::DisallowedField { .. }
         | QueryBuilderError::DisallowedPagination
+        | QueryBuilderError::MissingRequiredFilter(_)
         | QueryBuilderError::MalformedQuery(_) => 400,
         QueryBuilderError::InvalidFilterValue { .. }
         | QueryBuilderError::InvalidPaginationValue { .. } => 422,
