@@ -22,7 +22,7 @@ pub struct Model {
     pub id: i32,
     pub status: String,
     pub name: String,
-    pub comments_count: Option<i32>,
+    pub comments_count: Option<i64>,
     pub comments_exists: Option<bool>,
 }
 
@@ -258,7 +258,7 @@ async fn run_real_db(db: &sea_orm::DatabaseConnection) {
         .all(db)
         .await
         .unwrap();
-    let counts: Vec<Option<i32>> = rows.iter().map(|row| row.comments_count).collect();
+    let counts: Vec<Option<i64>> = rows.iter().map(|row| row.comments_count).collect();
     let exists: Vec<Option<bool>> = rows.iter().map(|row| row.comments_exists).collect();
     assert_eq!(counts, [Some(2), Some(1), Some(0), Some(0), Some(0)]);
     assert_eq!(
@@ -362,6 +362,9 @@ async fn executes_against_postgres() {
     };
     let db = Database::connect(&url).await.unwrap();
     db.execute_unprepared("DROP TABLE IF EXISTS posts")
+        .await
+        .unwrap();
+    db.execute_unprepared("DROP TABLE IF EXISTS comments")
         .await
         .unwrap();
     run_real_db(&db).await;
